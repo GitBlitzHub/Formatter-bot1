@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from posttowns import norm_place, resolve_post_town
+from posttowns import is_county, norm_place, resolve_post_town
 
 log = logging.getLogger("address")
 
@@ -69,6 +69,7 @@ def _title(s: str) -> str:
     for w in (s or "").split():
         if re.fullmatch(r"[A-Za-z][A-Za-z'’\-\.]*", w) and (w.isupper() or w.islower()):
             w = re.sub(r"(^|['’\-])([a-z])", lambda m: m.group(1) + m.group(2).upper(), w.lower())
+            w = re.sub(r"(['’])S(?=\.?$)", r"\1s", w)
             if w.lower().startswith("mc") and len(w) > 2:
                 w = "Mc" + w[2:].capitalize()
         out.append(w)
@@ -124,6 +125,8 @@ def _join(flat: str, number: str, street: str, town: str, pc: str, locality: str
 
     if locality and town and norm_place(locality) == norm_place(town):
         locality = ""
+    if locality and pc and is_county(locality, pc):
+        locality = ""
     if locality and street:
         ns, nl = norm_place(street), norm_place(locality)
         if ns == nl or ns.endswith(" " + nl):
@@ -145,6 +148,15 @@ def _resolve_locality_and_town(
     pc_info: dict | None = None,
     osm_town: str = "",
 ) -> tuple[str, str]:
+    if town_in and is_county(town_in, pc):
+        town_in = ""
+    if locality_in and is_county(locality_in, pc):
+        locality_in = ""
+    if lr_locality and is_county(lr_locality, pc):
+        lr_locality = ""
+    if osm_town and is_county(osm_town, pc):
+        osm_town = ""
+
     post_town = resolve_post_town(
         pc, town_in=town_in, lr_town=lr_town, pc_info=pc_info, osm_town=osm_town,
     )
@@ -165,6 +177,8 @@ def _resolve_locality_and_town(
     if not loc and lr_locality and norm_place(lr_locality) != norm_place(post_town):
         loc = _title(_clean_part(lr_locality))
     if loc and post_town and norm_place(loc) == norm_place(post_town):
+        loc = ""
+    if loc and is_county(loc, pc):
         loc = ""
     return loc, post_town
 
@@ -621,16 +635,27 @@ async def verify_address(
                 number, street = m.group(1), m.group(2)
             else:
                 street = parts[0]
-            if len(parts) > 1 and not town:
-                town = parts[-1]
+            if len(parts) > 1:
+                tail = [p for p in parts[1:] if not (pc and is_county(p, pc))]
+                if tail and not town:
+                    town = tail[-1]
+                if len(tail) > 1 and not locality:
+                    locality = tail[-2]
             elif len(parts) == 1:      # «12A Fleet Street London» без запятых
                 mm = re.match(rf"^(.*?\b(?:{_STREET_WORDS}))\b\s*(.*)$", street, re.I)
                 if mm:
-                    street, town = mm.group(1), town or mm.group(2)
+                    street, tail_town = mm.group(1), mm.group(2)
+                    if tail_town and not (pc and is_county(tail_town, pc)) and not town:
+                        town = tail_town
 
     number, street = number.strip(), _title(_expand(street.strip())) if street else ""
     flat, town = _title(flat.strip()), _title(town.strip())
     locality = _title(locality.strip())
+    if pc:
+        if town and is_county(town, pc):
+            town = ""
+        if locality and is_county(locality, pc):
+            locality = ""
     notes: list[str] = []
 
     async with httpx.AsyncClient(timeout=_TIMEOUT, headers={"User-Agent": UA}) as client:
@@ -654,6 +679,12 @@ async def verify_address(
                     ["Посткод не указан и по улице/городу его определить не удалось"])
             pc, info = new_pc, new_info
             notes.append(why)
+
+        if pc:
+            if town and is_county(town, pc):
+                town = ""
+            if locality and is_county(locality, pc):
+                locality = ""
 
         # PAF — приоритет
         if IDEAL_KEY:

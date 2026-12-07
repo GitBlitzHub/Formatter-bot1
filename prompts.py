@@ -54,6 +54,9 @@ SYSTEM_PROMPT = """
    addr_flat (Flat 2 / Apartment 5 / название дома), addr_number (35, 12A),
    addr_street, addr_locality (деревня/пригород/район, если явно указан во вводе отдельно от города),
    addr_town (город, если указан во вводе), addr_postcode (как написано, даже с опечаткой).
+   Графства и административные округа (counties: Surrey, Kent, Hampshire, Herts, Beds,
+   County Durham, London Borough of ... и т.д.) НЕ включай в addr_town и addr_locality
+   (исключение — если название графства совпадает с самим городом, напр. Bristol или Durham).
    Если адреса нет — всё "".
 
 ВАЖНО:
