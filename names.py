@@ -102,6 +102,12 @@ georgia millie evie phoebe imogen freya molly sophie zoe tracy gemma kerry joann
 sam ben tom dan nick matt chris jim bob bill dave steve mike tim tony andy alex joe jon pete rob ed ted
 jane jo kate katie kathy beth liz lizzie sue susie sally hayley kirsty nikki vicky jenny jen becky
 mohammed muhammad ahmed ali omar hassan hussain ibrahim yusuf aisha fatima priya raj amit sanjay anita
+alastair alistair gareth gavin ewan euan hamish fergus rory declan ciaran conor seamus brendan kieran darren shaun
+hugh nigel rupert miles sebastian tobias felix hugo jasper jude caleb isaac owen evan morgan lloyd duncan angus
+fraser norman leslie bernard stanley ernest edmund edwin leonard roland gordon graeme allan glenn
+fiona siobhan maeve clare elaine alison wendy yvonne pauline maureen eileen sheila valerie lesley melanie nadia
+georgina philippa harriet beatrice clara eleanor florence edith hazel violet ruby iris rose jade esme scarlett
+sienna matilda isabelle zara maya nina lara tara erin naomi esther miriam leah bethany stacey kayleigh carly
 """.split())
 
 
@@ -173,6 +179,8 @@ def resolve_name(
     llm_last: str = "",
     explicit: str = "",          # "label" | "comma" | ""
     llm_first: str = "",
+    llm_middle: str = "",
+    warn_dl_mismatch: bool = True,
 ) -> NameResult:
     """Выбирает фамилию среди токенов по уликам, а не по позиции."""
     res = NameResult()
@@ -214,8 +222,9 @@ def resolve_name(
                 if (i2 or "9") == dl.initial2:
                     score += 10
 
-        if explicit and llm_last_n and _norm(sur) == llm_last_n:
-            score += 70
+        explicit_confirmed = bool(explicit and llm_last_n and _norm(sur) == llm_last_n)
+        if explicit_confirmed:
+            score += 85
             why.append("явно помечена в тексте" if explicit == "label" else "формат «ФАМИЛИЯ, Имя»")
 
         if llm_last_n and _norm(sur) == llm_last_n:
@@ -241,7 +250,24 @@ def resolve_name(
             score -= 12           # «фамилия» целиком из личных имён — подозрительно
 
         if len(sur_tokens) == 1 and len(_norm(sur_tokens[0])) == 1 and any(len(_norm(t)) > 1 for t in tokens):
-            score -= 10           # однобуквенный инициал не должен побеждать как фамилия
+            score -= 20           # однобуквенный инициал не должен побеждать как фамилия
+
+        # штраф за многословную фамилию без частиц/дефиса/апострофа (если не подтверждена DL/меткой)
+        has_particle = any(_norm(t) in _PARTICLES for t in sur_tokens)
+        has_punct = any(ch in t for t in sur_tokens for ch in ("-", "'", "’"))
+        dl_confirmed = bool(
+            dl
+            and _dl_match_score(sur, dl.surname5) >= 70
+            and not (len(sur_tokens) >= 2 and len(_norm(sur_tokens[0])) >= 5)
+        )
+        if (
+            len(sur_tokens) >= 2
+            and not has_particle
+            and not has_punct
+            and not dl_confirmed
+            and not explicit_confirmed
+        ):
+            score -= 18 * (len(sur_tokens) - 1)
 
         # частицы (Van, De...) должны входить в фамилию, а не в имя
         if rest and _norm(rest[-1]) in _PARTICLES and k < 3:
@@ -255,9 +281,32 @@ def resolve_name(
     score, start, k, sur, rest, why = best
     margin = score - scored[1][0] if len(scored) > 1 else score
 
+    if (
+        dl
+        and _dl_match_score(sur, dl.surname5) >= 70
+        and dl.initial1 != "9"
+        and dl.initial2 != "9"
+        and dl.initial1 != dl.initial2
+        and len(rest) >= 2
+        and explicit != "label"
+    ):
+        i0 = _norm(rest[0])[:1].upper()
+        i1 = _norm(rest[1])[:1].upper()
+        if i0 == dl.initial2 and i1 == dl.initial1:
+            rest[0], rest[1] = rest[1], rest[0]
+
     res.last = sur
     res.first = rest[0] if rest else ""
     res.middle = " ".join(rest[1:])
+
+    if explicit == "label" and llm_first:
+        exp_first_toks = tokenize_name(llm_first)
+        exp_mid_toks = tokenize_name(llm_middle)
+        exp_all = exp_first_toks + exp_mid_toks
+        if exp_all and sorted(_norm(t) for t in rest) == sorted(_norm(t) for t in exp_all):
+            res.first = " ".join(exp_first_toks)
+            res.middle = " ".join(exp_mid_toks)
+
     res.reasons = why
 
     joined = " ".join(why)
@@ -279,7 +328,7 @@ def resolve_name(
 
     if dl:
         res.gender = dl.gender
-        if _dl_match_score(sur, dl.surname5) < 70:
+        if warn_dl_mismatch and _dl_match_score(sur, dl.surname5) < 70:
             res.warnings.append(
                 "Фамилия «%s» не совпадает с номером прав (%s…) — "
                 "проверь фамилию или номер" % (sur, dl.surname5.rstrip("9"))
