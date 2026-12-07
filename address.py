@@ -46,8 +46,21 @@ _POSTCODE_FUZZY_RE = re.compile(
     r"(?:^|[,\s])\b(GIR\s?[0OQ]AA|[A-Z]{1,2}\d[A-Z\d]?\s?[\dOIBSZLQ][A-Z]{2})\s*$",
     re.IGNORECASE,
 )
-_STREET_WORDS = ("road|street|lane|avenue|drive|close|court|gardens|place|crescent|square|terrace|grove|"
-                 "park|way|walk|hill|row|mews|rise|view|green|parade|rd|st|ave|ln|dr|ct|cl|gdns")
+_STRONG_STREET_WORDS = (
+    "road|street|lane|avenue|drive|way|walk|close|crescent|grove|hill|row|mews|rise|parade|"
+    "highway|alley|boulevard|rd|st|ave|av|ln|dr|cl|cres|gr|hwy|pde"
+)
+_WEAK_STREET_WORDS = "view|court|gardens|park|place|square|terrace|green|ct|gdns|pl|sq|ter|tce|pk"
+_STREET_WORDS = f"{_STRONG_STREET_WORDS}|{_WEAK_STREET_WORDS}"
+_BUILDING_WORDS = (
+    "flat|apartment|apt|unit|suite|room|house|cottage|cottages|farm|lodge|manor|hall|"
+    "villa|villas|grange|barn|mill|tower|mansions|apartments|chambers|building|buildings|"
+    "bungalow|rectory|vicarage"
+)
+_HOUSE_NUM_RE = r"\d+[A-Za-z]?(?:\s*[-–/]\s*\d+[A-Za-z]?)?"
+_STREET_MODIFIER_WORDS = {"north", "south", "east", "west", "central", "upper", "lower", "new", "old"}
+_FLAT_PREFIX_RE = re.compile(r"^(?:flat|apartment|apt|unit|suite|room)\b", re.IGNORECASE)
+_ORDINAL_RE = re.compile(r"^\d+(?:st|nd|rd|th)\b", re.IGNORECASE)
 _COUNTRY_TAIL = re.compile(
     r"[\s,]*\b(united kingdom|uk|u\.k\.|great britain|gb|england|scotland|wales|northern ireland)\b\.?[\s,]*$",
     re.IGNORECASE,
@@ -119,6 +132,59 @@ def _clean_part(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").strip(" ,")).strip()
 
 
+def _norm_house_num(s: str) -> str:
+    return re.sub(r"\s+", "", (s or "").strip().upper()).replace("–", "-")
+
+
+def _clean_house_num_display(s: str) -> str:
+    return re.sub(r"\s+", "", (s or "").strip()).replace("–", "-")
+
+
+def _append_flat(flat: str, prefix: str) -> str:
+    p = _clean_part(prefix)
+    if not p:
+        return _clean_part(flat)
+    f = _clean_part(flat)
+    if not f:
+        return p
+    nf, np = norm_place(f), norm_place(p)
+    if nf == np or np in [norm_place(x) for x in f.split(",")]:
+        return f
+    if nf in [norm_place(x) for x in p.split(",")]:
+        return p
+    return f"{f}, {p}"
+
+
+def _extract_street_subphrase(street_in: str, candidates) -> tuple[str, str, str] | None:
+    """Ищет реальную улицу-кандидат как смежную подстроку слов внутри street_in."""
+    w_in = _expand(street_in).split()
+    if not w_in:
+        return None
+    best_match: tuple[int, float, str, str, str] | None = None
+    for cand in candidates:
+        cand_clean = _clean_part(cand)
+        if not cand_clean:
+            continue
+        w_cand = _expand(cand_clean).split()
+        k = len(w_cand)
+        if k == 0 or k > len(w_in):
+            continue
+        if k == 1 and len(w_in) > 1 and norm_place(street_in) != norm_place(cand_clean):
+            continue
+        for i in range(len(w_in) - k + 1):
+            sub = " ".join(w_in[i : i + k])
+            score = _ssim(sub, cand_clean)
+            if score >= 0.88:
+                prefix = " ".join(w_in[:i])
+                suffix = " ".join(w_in[i + k :])
+                key = (k, score)
+                if best_match is None or key > (best_match[0], best_match[1]):
+                    best_match = (k, score, prefix, cand, suffix)
+    if best_match is None:
+        return None
+    return best_match[2], best_match[3], best_match[4]
+
+
 def _join(flat: str, number: str, street: str, town: str, pc: str, locality: str = "") -> str:
     flat = _clean_part(flat)
     number = _clean_part(number)
@@ -165,15 +231,28 @@ def _resolve_locality_and_town(
         pc, town_in=town_in, lr_town=lr_town, pc_info=pc_info, osm_town=osm_town,
     )
     loc = _clean_part(locality_in)
-    if not loc and town_in:
-        if norm_place(town_in) != norm_place(post_town):
+    if not loc and town_in and norm_place(town_in) != norm_place(post_town):
+        np_town_in = norm_place(town_in)
+        np_post_town = norm_place(post_town)
+        w_in = _clean_part(town_in).split()
+        w_pt = _clean_part(post_town).split()
+        if (
+            np_post_town
+            and np_town_in.endswith(" " + np_post_town)
+            and len(w_in) > len(w_pt)
+            and norm_place(" ".join(w_in[-len(w_pt):])) == np_post_town
+        ):
+            prefix = _clean_part(" ".join(w_in[:-len(w_pt)]))
+            if prefix and not is_county(prefix, pc):
+                loc = prefix
+        if not loc:
             admin_dist = (pc_info or {}).get("admin_district") or ""
             parish = (pc_info or {}).get("parish") or ""
             bua = (pc_info or {}).get("bua") or ""
             if (
                 admin_dist
-                and norm_place(town_in) == norm_place(admin_dist)
-                and norm_place(town_in) not in {norm_place(parish), norm_place(bua)}
+                and np_town_in == norm_place(admin_dist)
+                and np_town_in not in {norm_place(parish), norm_place(bua)}
             ):
                 loc = ""
             else:
@@ -263,11 +342,11 @@ async def _paf_lookup(client, pc: str, flat: str, number: str, street: str):
     if not rows:
         return "", ["Посткод не найден в PAF"]
 
-    num = number.upper().replace(" ", "")
+    num = _norm_house_num(number)
     best, best_s = None, 0.0
     for a in rows:
         s = 0.0
-        a_num = (a.get("building_number") or "").upper()
+        a_num = _norm_house_num(a.get("building_number") or "")
         a_name = (a.get("building_name") or "")
         a_thor = a.get("thoroughfare") or a.get("dependant_thoroughfare") or ""
         if num:
@@ -285,7 +364,7 @@ async def _paf_lookup(client, pc: str, flat: str, number: str, street: str):
     if not best:
         return "", ["В PAF нет такого дома по этому посткоду"]
 
-    ok_num = (not num) or (best.get("building_number", "").upper() == num
+    ok_num = (not num) or (_norm_house_num(best.get("building_number", "")) == num
                            or num in (best.get("building_name") or "").upper().split())
     ok_street = (not street) or _ssim(street, best.get("thoroughfare") or "") >= 0.8
     if not (ok_num and ok_street):
@@ -369,15 +448,22 @@ def _lr_match(rows: list[dict], flat: str, number: str, street: str):
     best = max(streets, key=lambda x: _ssim(_expand(street), x), default=None) if street else None
     if street and (not best or _ssim(_expand(street), best) < 0.8):
         return None, None, []
-    n = number.upper().replace(" ", "")
+    n = _norm_house_num(number)
     same = [r for r in rows if best is None or r.get("street") == best]
     hit = None
     if n:
         for r in same:
-            if r.get("paon", "").upper().replace(" ", "") == n:
+            if _norm_house_num(r.get("paon", "")) == n:
                 if flat and r.get("saon") and _sim(flat, r["saon"]) < 0.6:
                     hit = hit or None
                     continue
+                hit = r
+                break
+    elif flat:
+        flat_parts = {norm_place(x) for x in flat.split(",") if x.strip()}
+        for r in same:
+            paon = r.get("paon", "")
+            if paon and norm_place(paon) in flat_parts:
                 hit = r
                 break
     others = sorted({r.get("paon", "") for r in same if r.get("paon")})[:12]
@@ -390,7 +476,36 @@ async def _lr_verify(client, pc, flat, number, street, town_in, notes, locality_
         return None
     best, hit, others = _lr_match(rows, flat, number, street)
     if best is None:
-        return None
+        streets = {r["street"] for r in rows if "street" in r}
+        sub = _extract_street_subphrase(street, streets)
+        if sub is None:
+            return None
+        prefix, matched_street, suffix = sub
+        if prefix:
+            flat = _append_flat(flat, _title(prefix))
+        if suffix and not locality_in and not is_county(suffix, pc) and not (
+            town_in and norm_place(suffix) == norm_place(town_in)
+        ):
+            locality_in = _title(suffix)
+        best = matched_street
+        n = _norm_house_num(number)
+        same = [r for r in rows if r.get("street") == best]
+        hit = None
+        if n:
+            for r in same:
+                if _norm_house_num(r.get("paon", "")) == n:
+                    if flat and r.get("saon") and _sim(flat, r["saon"]) < 0.6:
+                        continue
+                    hit = r
+                    break
+        elif flat:
+            flat_parts = {norm_place(x) for x in flat.split(",") if x.strip()}
+            for r in same:
+                paon = r.get("paon", "")
+                if paon and norm_place(paon) in flat_parts:
+                    hit = r
+                    break
+        others = sorted({r.get("paon", "") for r in same if r.get("paon")})[:12]
     lr_town = _title(next((r.get("town", "") for r in rows if r.get("street") == best and r.get("town")), ""))
     lr_locality = _title(next((r.get("locality", "") for r in rows if r.get("street") == best and r.get("locality")), ""))
     loc, town = _resolve_locality_and_town(
@@ -500,13 +615,13 @@ async def _osm_check(client, lat: float, lon: float, number: str, street: str, p
        исправления опечатки в названии.
     """
     want = _expand(street)
-    n = number.upper().replace(" ", "")
+    n = _norm_house_num(number)
 
     # 1. дом
     if n:
         for r in await _nominatim(client, {"q": f"{number} {street}, {pc}"}):
             a = r.get("address", {})
-            if (a.get("house_number", "").upper().replace(" ", "") == n
+            if (_norm_house_num(a.get("house_number", "")) == n
                     and _ssim(want, a.get("road", "")) >= 0.85
                     and _near(r, lat, lon, 2500)):
                 return (a.get("road"), True, a.get("postcode", ""),
@@ -531,7 +646,7 @@ async def _osm_check(client, lat: float, lon: float, number: str, street: str, p
     for url in _OVERPASS:
         try:
             r = await asyncio.wait_for(_get(client, url, params={"data": qy}), 7)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             continue
         if r is not None and r.status_code == 200:
             try:
@@ -544,16 +659,21 @@ async def _osm_check(client, lat: float, lon: float, number: str, street: str, p
     if not names:                       # Overpass недоступен — нащупываем улицы через reverse
         names = await _nearby_roads(client, lat, lon)
     best = max(names, key=lambda x: _ssim(want, x), default=None)
-    if best and _ssim(want, best) >= 0.8:
+    matched = best if (best and _ssim(want, best) >= 0.8) else None
+    if matched is None:
+        sub = _extract_street_subphrase(want, names)
+        if sub is not None:
+            matched = sub[1]
+    if matched:
         house = pc_h = town_h = ""
         for t in tags:
-            if (n and t.get("addr:housenumber", "").upper().replace(" ", "") == n
-                    and t.get("addr:street") == best):
+            if (n and _norm_house_num(t.get("addr:housenumber", "")) == n
+                    and t.get("addr:street") == matched):
                 house = True
                 pc_h = t.get("addr:postcode", "")
                 town_h = t.get("addr:city", "")
                 break
-        return best, bool(house), pc_h, town_h
+        return matched, bool(house), pc_h, town_h
     return None, False, "", ""
 
 
@@ -570,7 +690,7 @@ async def _osm_text_check(client, number: str, street: str, pc: str, town: str):
         countrycodes = "gb,gg,je,im"
 
     want = _expand(street)
-    n = number.upper().replace(" ", "")
+    n = _norm_house_num(number)
 
     if n:
         queries = [f"{number} {street}, {pc}"]
@@ -582,7 +702,7 @@ async def _osm_text_check(client, number: str, street: str, pc: str, town: str):
                 a = r.get("address", {})
                 road = a.get("road") or r.get("name", "")
                 if (
-                    a.get("house_number", "").upper().replace(" ", "") == n
+                    _norm_house_num(a.get("house_number", "")) == n
                     and road
                     and _ssim(want, road) >= 0.85
                 ):
@@ -649,8 +769,19 @@ async def _free_lookup(client, pc: str, pc_info: dict | None, flat, number, stre
         if not found:
             return AddressResult(
                 "NOT_FOUND", "",
-                notes + [f"Улица «{street}» не найдена рядом с посткодом {pc}. "
-                         "Либо ошибка в улице/посткоде, либо такого адреса нет."])
+                notes + [(f"Улица «{street}» не найдена рядом с посткодом {pc}. "
+                          "Либо ошибка в улице/посткоде, либо такого адреса нет.")])
+
+    if _ssim(street, found) < 0.8:
+        sub = _extract_street_subphrase(street, [found])
+        if sub is not None:
+            prefix, _, suffix = sub
+            if prefix:
+                flat = _append_flat(flat, _title(prefix))
+            if suffix and not locality_in and not is_county(suffix, pc) and not (
+                town_in and norm_place(suffix) == norm_place(town_in)
+            ):
+                locality_in = _title(suffix)
 
     if _ssim(street, found) < 0.97 or _expand(street).lower() != found.lower():
         notes.append(f"Улица исправлена: «{street}» → «{found}»")
@@ -722,6 +853,118 @@ async def _restore_postcode(client, pc, number, street, town):
 
 # ------------------------------------------------------------ главное ----
 
+_NUM_PREFIX_RE = re.compile(rf"^({_HOUSE_NUM_RE})\s+(.+)$")
+_NUM_ONLY_RE = re.compile(rf"^{_HOUSE_NUM_RE}$")
+_STRONG_STREET_RE = re.compile(rf"\b(?:{_STRONG_STREET_WORDS})\b", re.IGNORECASE)
+_ANY_STREET_RE = re.compile(rf"\b(?:{_STREET_WORDS})\b", re.IGNORECASE)
+_BUILDING_RE = re.compile(rf"\b(?:{_BUILDING_WORDS})\b", re.IGNORECASE)
+
+
+def _split_house_num_prefix(s: str) -> tuple[str, str]:
+    txt = s.strip()
+    if _ORDINAL_RE.match(txt):
+        return "", txt
+    m = _NUM_PREFIX_RE.match(txt)
+    if m:
+        return _clean_house_num_display(m.group(1)), m.group(2).strip()
+    return "", txt
+
+
+def _select_street_idx(parts: list[str]) -> int:
+    for i, p in enumerate(parts):
+        if not _FLAT_PREFIX_RE.match(p) and not _ORDINAL_RE.match(p) and _NUM_PREFIX_RE.match(p):
+            return i
+    for i, p in enumerate(parts):
+        if not _FLAT_PREFIX_RE.match(p) and _STRONG_STREET_RE.search(p):
+            return i
+    for i in range(len(parts) - 1, -1, -1):
+        p = parts[i]
+        if _ANY_STREET_RE.search(p) and not (_BUILDING_RE.search(p) and not _STRONG_STREET_RE.search(p)):
+            return i
+    return 0
+
+
+def _split_street_tail(street: str, town: str, locality: str, pc: str) -> tuple[str, str, str]:
+    matches = list(_ANY_STREET_RE.finditer(street))
+    if not matches:
+        return street, town, locality
+    last_m = matches[-1]
+    tail_after = street[last_m.end():].strip(" ,")
+    if not tail_after:
+        return street, town, locality
+    first_tail_word = tail_after.split()[0].lower().strip(".,")
+    if first_tail_word in _STREET_MODIFIER_WORDS:
+        return street, town, locality
+    new_street = street[:last_m.end()].strip(" ,")
+    if not (pc and is_county(tail_after, pc)):
+        if not town:
+            town = tail_after
+        elif not locality and norm_place(tail_after) != norm_place(town):
+            locality = tail_after
+    return new_street, town, locality
+
+
+def _parse_address_inputs(
+    raw: str,
+    flat: str,
+    number: str,
+    street: str,
+    town: str,
+    locality: str,
+    pc: str,
+    m_fuzzy=None,
+) -> tuple[str, str, str, str, str]:
+    if not street and raw:
+        rest = _POSTCODE_RE.sub("", raw)
+        if m_fuzzy:
+            rest = rest[:m_fuzzy.start(1)] + rest[m_fuzzy.end(1):]
+        parts = [p.strip() for p in re.split(r"[,\n]+", rest) if p.strip()]
+        if parts:
+            if _NUM_ONLY_RE.fullmatch(parts[0]) and len(parts) > 1:
+                if not number:
+                    number = _clean_house_num_display(parts[0])
+                parts = parts[1:]
+            s_idx = _select_street_idx(parts)
+            if s_idx > 0:
+                flat = _append_flat(flat, ", ".join(parts[:s_idx]))
+            cand_street = parts[s_idx]
+            if not number:
+                num_p, cand_street = _split_house_num_prefix(cand_street)
+                if num_p:
+                    number = num_p
+            street = cand_street
+            tail = [p for p in parts[s_idx + 1:] if not (pc and is_county(p, pc))]
+            if tail and not town:
+                town = tail[-1]
+            if len(tail) > 1 and not locality:
+                locality = tail[-2]
+    elif street:
+        if "," in street:
+            subparts = [p.strip() for p in street.split(",") if p.strip()]
+            if subparts:
+                if _NUM_ONLY_RE.fullmatch(subparts[0]) and len(subparts) > 1:
+                    if not number:
+                        number = _clean_house_num_display(subparts[0])
+                    subparts = subparts[1:]
+                s_idx = _select_street_idx(subparts)
+                if s_idx > 0:
+                    flat = _append_flat(flat, ", ".join(subparts[:s_idx]))
+                street = subparts[s_idx]
+                sub_tail = [p for p in subparts[s_idx + 1:] if not (pc and is_county(p, pc))]
+                if sub_tail and not town:
+                    town = sub_tail[-1]
+                if len(sub_tail) > 1 and not locality:
+                    locality = sub_tail[-2]
+        if not number and street:
+            num_p, street = _split_house_num_prefix(street)
+            if num_p:
+                number = num_p
+
+    if street:
+        street, town, locality = _split_street_tail(street, town, locality, pc)
+    return flat, number, street, town, locality
+
+
 async def verify_address(
     raw: str, *, flat: str = "", number: str = "", street: str = "",
     town: str = "", postcode: str = "", locality: str = "",
@@ -737,29 +980,9 @@ async def verify_address(
     pc_text = postcode or (m_pc.group(0) if m_pc else (m_fuzzy.group(1) if m_fuzzy else ""))
     pc = format_postcode(pc_text) if pc_text else ""
 
-    if not street and raw:      # LLM не разобрала — берём «как есть», чистим
-        rest = _POSTCODE_RE.sub("", raw)
-        if m_fuzzy:
-            rest = rest[:m_fuzzy.start(1)] + rest[m_fuzzy.end(1):]
-        parts = [p.strip() for p in re.split(r"[,\n]+", rest) if p.strip()]
-        if parts:
-            m = re.match(r"^(\d+[A-Za-z]?)\s+(.+)$", parts[0])
-            if m and not number:
-                number, street = m.group(1), m.group(2)
-            else:
-                street = parts[0]
-            if len(parts) > 1:
-                tail = [p for p in parts[1:] if not (pc and is_county(p, pc))]
-                if tail and not town:
-                    town = tail[-1]
-                if len(tail) > 1 and not locality:
-                    locality = tail[-2]
-            elif len(parts) == 1:      # «12A Fleet Street London» без запятых
-                mm = re.match(rf"^(.*?\b(?:{_STREET_WORDS}))\b\s*(.*)$", street, re.I)
-                if mm:
-                    street, tail_town = mm.group(1), mm.group(2)
-                    if tail_town and not (pc and is_county(tail_town, pc)) and not town:
-                        town = tail_town
+    flat, number, street, town, locality = _parse_address_inputs(
+        raw, flat, number, street, town, locality, pc, m_fuzzy=m_fuzzy,
+    )
 
     number, street = number.strip(), _title(_expand(street.strip())) if street else ""
     flat, town = _title(flat.strip()), _title(town.strip())
