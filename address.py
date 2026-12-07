@@ -224,6 +224,13 @@ def _is_redundant_admin_district(name: str, pc_info: dict | None) -> bool:
     )
 
 
+def _is_unparished(pc_info: dict | None) -> bool:
+    if not pc_info:
+        return True
+    parish = (pc_info.get("parish") or "").strip().lower()
+    return not parish or "unparished area" in parish
+
+
 def _resolve_locality_and_town(
     pc: str,
     town_in: str,
@@ -232,6 +239,7 @@ def _resolve_locality_and_town(
     lr_locality: str = "",
     pc_info: dict | None = None,
     osm_town: str = "",
+    lr_matched: bool = False,
 ) -> tuple[str, str]:
     if town_in and is_county(town_in, pc):
         town_in = ""
@@ -271,6 +279,24 @@ def _resolve_locality_and_town(
     if loc and post_town and norm_place(loc) == norm_place(post_town):
         loc = ""
     if loc and is_county(loc, pc):
+        loc = ""
+    if lr_matched and not lr_locality and loc:
+        parish = (pc_info or {}).get("parish") or ""
+        if not (
+            not _is_unparished(pc_info)
+            and norm_place(parish) != norm_place(post_town)
+            and norm_place(loc) == norm_place(parish)
+        ):
+            loc = ""
+    elif (
+        not lr_matched
+        and loc
+        and pc_info
+        and post_town
+        and norm_place(loc) == norm_place(pc_info.get("admin_ward") or "")
+        and _is_unparished(pc_info)
+        and norm_place(pc_info.get("bua") or "") == norm_place(post_town)
+    ):
         loc = ""
     return loc, post_town
 
@@ -518,7 +544,13 @@ async def _lr_verify(client, pc, flat, number, street, town_in, notes, locality_
     lr_town = _title(next((r.get("town", "") for r in rows if r.get("street") == best and r.get("town")), ""))
     lr_locality = _title(next((r.get("locality", "") for r in rows if r.get("street") == best and r.get("locality")), ""))
     loc, town = _resolve_locality_and_town(
-        pc, town_in, locality_in, lr_town=lr_town, lr_locality=lr_locality, pc_info=pc_info,
+        pc,
+        town_in,
+        locality_in,
+        lr_town=lr_town,
+        lr_locality=lr_locality,
+        pc_info=pc_info,
+        lr_matched=True,
     )
     name = _title(best)
     if _expand(street).lower() != name.lower():
