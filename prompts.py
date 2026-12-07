@@ -59,7 +59,7 @@ SYSTEM_PROMPT = """
    addr_flat (квартира Flat 2 / Apartment 5 И/ИЛИ название дома/коттеджа/фермы без номера: Woodlands, Holly Cottage, Hambleton View, Flat 16, Stephenson House),
    addr_number (номер или диапазон: 35, 12A, 30-32, в т.ч. если после номера стоит запятая: "86, St. David's Road" -> addr_number: "86", addr_street: "St. David's Road"),
    addr_street (ТОЛЬКО название улицы, без названия дома перед ней и без деревни/пригорода после неё),
-   addr_locality (деревня/пригород/район, если явно указан во вводе отдельно от города),
+   addr_locality (деревня/пригород/район, если явно указан во вводе отдельно от города; для адресов с addr_town = "London" лондонские боро/районы вроде Ealing, Camden, Islington, Kensington НЕ указывай в addr_locality),
    addr_town (город, если указан во вводе), addr_postcode (как написано, даже с опечаткой).
    Графства и административные округа (counties: Surrey, Kent, Hampshire, Herts, Beds,
    County Durham, London Borough of ... и т.д.) НЕ включай в addr_town и addr_locality
