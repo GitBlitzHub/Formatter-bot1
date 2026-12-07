@@ -155,3 +155,159 @@ def test_person_tokens_label_prefers_last_name_and_skips_duplicates():
 
     # Пустые нормализованные токены (только пунктуация) не ломают _contains_tokens
     assert _contains_tokens(["Jason", "HARMAN"], ["---"]) is False
+
+
+# ---------- К1: сохранение Mc без подмены на Mac ----------
+
+
+def test_k1_mc_preserved_despite_mac_in_dl_and_llm(monkeypatch):
+    import asyncio
+
+    import normalizer
+    from address import AddressResult
+    from schemas import Person
+
+    async def fake_verify_address(*args, **kwargs):
+        return AddressResult(status="NO_ADDRESS")
+
+    monkeypatch.setattr(normalizer, "verify_address", fake_verify_address)
+
+    p = Person(
+        name_tokens=["Fiona", "MacDonald"],
+        surname_guess="MacDonald",
+        last_name="MacDonald",
+        dob="15.10.1970",
+        gender="F",
+    )
+    raw = "Fiona McDonald 15/10/1970 MACDO701015F99AA 01"
+    out = asyncio.run(normalizer.build_block(p, raw))
+    assert "LAST NAME: MCDONALD\n" in out, out
+    assert "NUMBER DL: MACDO760150F99" in out, out
+
+
+def test_k1_mckenzie_restored_and_macleod_preserved(monkeypatch):
+    import asyncio
+
+    import normalizer
+    from address import AddressResult
+    from schemas import Person
+
+    async def fake_verify_address(*args, **kwargs):
+        return AddressResult(status="NO_ADDRESS")
+
+    monkeypatch.setattr(normalizer, "verify_address", fake_verify_address)
+
+    p_mc = Person(
+        name_tokens=["Ian", "MacKenzie"],
+        surname_guess="MacKenzie",
+        last_name="MacKenzie",
+        dob="01.02.1980",
+        gender="M",
+    )
+    out_mc = asyncio.run(normalizer.build_block(p_mc, "Ian McKenzie 01/02/1980"))
+    assert "LAST NAME: MCKENZIE\n" in out_mc, out_mc
+
+    p_mac = Person(
+        name_tokens=["Ian", "MacLeod"],
+        surname_guess="MacLeod",
+        last_name="MacLeod",
+        dob="01.02.1980",
+        gender="M",
+    )
+    out_mac = asyncio.run(normalizer.build_block(p_mac, "Ian MacLeod 01/02/1980"))
+    assert "LAST NAME: MACLEOD\n" in out_mac, out_mac
+
+
+def test_k1_prompt_forbids_mc_to_mac_substitution():
+    from prompts import SYSTEM_PROMPT
+
+    assert "McDonald" in SYSTEM_PROMPT
+    assert "Mc" in SYSTEM_PROMPT and "Mac" in SYSTEM_PROMPT
+
+
+# ---------- К2: DLInfo в resolve_name ----------
+
+
+def test_k2_build_block_uses_dl_from_raw_and_person(monkeypatch):
+    import asyncio
+
+    import normalizer
+    from address import AddressResult
+    from schemas import Person
+
+    async def fake_verify_address(*args, **kwargs):
+        return AddressResult(status="NO_ADDRESS")
+
+    monkeypatch.setattr(normalizer, "verify_address", fake_verify_address)
+
+    for p_dl, raw in (
+        ("", "Grant James 10/10/1980 GRANT801010J99AB 01"),
+        ("GRANT801010J99AB 01", "Grant James 10/10/1980"),
+    ):
+        p = Person(
+            name_tokens=["Grant", "James"],
+            surname_guess="James",
+            dob="10.10.1980",
+            gender="M",
+            dl_number=p_dl,
+        )
+        out = asyncio.run(normalizer.build_block(p, raw))
+        assert "FIRST NAME: Mr James\n" in out, out
+        assert "LAST NAME: GRANT\n" in out, out
+        assert "NUMBER DL: GRANT810100J99" in out, out
+        assert "Не удалось уверенно" not in out, out
+
+
+# ---------- К3: Приоритет меток и запятой ----------
+
+
+def test_k3_comma_and_label_priority():
+    x1 = r("SMITH, John David", llm_last="SMITH", explicit="comma")
+    assert (x1.first, x1.middle, x1.last) == ("John", "David", "SMITH")
+
+    x2 = resolve_name(
+        ["JAMES", "George", "Thomas"],
+        llm_last="JAMES",
+        explicit="label",
+        llm_first="Thomas",
+        llm_middle="George",
+    )
+    assert (x2.first, x2.middle, x2.last) == ("Thomas", "George", "JAMES")
+
+    x3 = r("Taylor, Alex Robert", llm_last="Taylor", explicit="comma")
+    assert (x3.first, x3.middle, x3.last) == ("Alex", "Robert", "Taylor")
+
+
+# ---------- К4: Скоринг и порядок First/Middle по DLInfo ----------
+
+
+def test_k4_middle_names_and_initials_not_pulled_into_surname():
+    x1 = r("John Alastair Smith", llm_last="Alastair Smith")
+    assert (x1.first, x1.middle, x1.last) == ("John", "Alastair", "Smith")
+
+    x2 = r("Thomas George Brown")
+    assert (x2.first, x2.middle, x2.last) == ("Thomas", "George", "Brown")
+
+    x3 = r("SMITH John Michael")
+    assert (x3.first, x3.middle, x3.last) == ("John", "Michael", "SMITH")
+
+    x4 = r("John R. Smith")
+    assert (x4.first, x4.middle, x4.last) == ("John", "R.", "Smith")
+
+
+def test_k4_dl_initials_reorder_first_and_middle():
+    dl = parse_dl("SMITH800101JD9AB 01")
+    x = r("SMITH David John", dl=dl)
+    assert (x.first, x.middle, x.last) == ("John", "David", "SMITH")
+
+
+def test_k4_compound_surnames_preserved():
+    x1 = r("Michael Van Der Berg")
+    assert (x1.first, x1.last) == ("Michael", "Van Der Berg")
+
+    x2 = r("Mary St John")
+    assert (x2.first, x2.last) == ("Mary", "St John")
+
+    x3 = r("John O'Connor")
+    assert (x3.first, x3.last) == ("John", "O'Connor")
+

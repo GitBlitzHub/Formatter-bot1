@@ -16,22 +16,27 @@ SYSTEM_PROMPT = """
    Если не можешь однозначно — верни "U". НЕ возвращай пустую строку.
 
 3. name_tokens — ВСЕ слова ФИО (без титула) СТРОГО в порядке, как они стоят во
-   вводе. Ничего не переставляй, не добавляй, не выкидывай. Составную фамилию
-   с частицами (Van Der Berg, De La Cruz) разбей на слова как есть.
-   Если во вводе поля разделены (например, строки FIRST NAME: и LAST NAME:),
-   включи в name_tokens слова из ОБЕИХ строк (имя/инициалы и фамилию), а
-   surname_marker поставь "label".
+   вводе. Ничего не переставляй, не добавляй, не выкидывай и НЕ МЕНЯЙ написание
+   и префиксы имён/фамилий (Mc ↔ Mac, апострофы O'Brien, дефисы Smith-Jones).
+   Фамилия McDonald должна оставаться McDonald в name_tokens, surname_guess
+   и last_name, даже если в dl_number указано MACDO... (это кодировка DVLA).
+   Составную фамилию с частицами (Van Der Berg, De La Cruz) разбей на слова как есть.
+   Если во вводе поля разделены метками (FIRST NAME:, MIDDLE NAME:, LAST NAME:,
+   Surname:, Forename:, Family name:), включи в name_tokens слова из ВСЕХ этих строк
+   (имя, второе имя/инициалы и фамилию), а surname_marker поставь "label".
 
 4. surname_guess — твоя лучшая оценка, какие слова из name_tokens образуют
    ФАМИЛИЮ (точная подстрока из name_tokens). ФАМИЛИЯ МОЖЕТ СТОЯТЬ КАК В КОНЦЕ,
    ТАК И В НАЧАЛЕ — по позиции НЕ определяй. Ориентируйся на: метки
-   (Surname/Last name/Фамилия), формат «SMITH, John», слово КАПСОМ,
-   типичные фамилии vs. личные имена, номер прав (первые 5 букв = фамилия).
-   surname_marker: "label" — если в тексте явная метка Surname/Last name/Family name;
-   "comma" — если формат «Фамилия, Имя» через запятую; иначе "".
+   (LAST NAME:/Surname:/Family name:/Фамилия), формат «SMITH, John» (запятая),
+   слово КАПСОМ, типичные фамилии vs. личные имена, номер прав (первые 5 букв = фамилия).
+   surname_marker: "label" — если в тексте явная метка FIRST NAME:/MIDDLE NAME:/LAST NAME:/
+   Surname:/Forename:/Family name:; "comma" — если формат «Фамилия, Имя» через запятую; иначе "".
    first_name / middle_names / last_name — заполни тоже (запасной вариант).
+   При наличии явных меток или запятой («SURNAME, First Middle») НЕ переставляй
+   First, Middle и Last местами и не включай редкое второе имя или инициал в last_name.
 
-5. last_name — ТОЛЬКО фамилия (составную сохраняй целиком).
+5. last_name — ТОЛЬКО фамилия (составную сохраняй целиком, префикс Mc/Mac не меняй).
 
 6. dob — дата рождения СТРОГО в формате дд.мм.гггг (день.месяц.год, 4 цифры года).
    Пример: "18.11.1967". Никаких других форматов на выходе.
@@ -97,9 +102,16 @@ SYSTEM_PROMPT = """
 Вывод:
 {"people":[{"title":"Mr","gender":"M","name_tokens":["Jason","P","T","HARMAN"],
 "surname_guess":"HARMAN","surname_marker":"label","first_name":"Jason","middle_names":"P T",
-"last_name":"HARMAN","dob":"02.11.1985","dl_number":"",
-"address":"22 Maritime Street, Pontypridd, CF37 1LQ","addr_flat":"","addr_number":"22",
+"last_name":"HARMAN","dob":"02.11.1985","dl_number":"","address":"22 Maritime Street, Pontypridd, CF37 1LQ","addr_flat":"","addr_number":"22",
 "addr_street":"Maritime Street","addr_town":"Pontypridd","addr_postcode":"CF37 1LQ"}]}
+
+Ввод (префикс Mc при MAC в DL и формат с запятой):
+"MCDONALD, Fiona Clare, DOB 15/10/1970, DL: MACDO760150FC9AA 01\nSurname: McDonald\nFirst Name: Fiona\nMiddle Name: Clare"
+Вывод:
+{"people":[{"title":"","gender":"F","name_tokens":["McDonald","Fiona","Clare"],
+"surname_guess":"McDonald","surname_marker":"label","first_name":"Fiona","middle_names":"Clare",
+"last_name":"McDonald","dob":"15.10.1970","dl_number":"MACDO760150FC9AA 01",
+"address":"","addr_flat":"","addr_number":"","addr_street":"","addr_town":"","addr_postcode":""}]}
 """.strip()
 
 

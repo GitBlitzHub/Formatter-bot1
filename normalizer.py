@@ -5,7 +5,7 @@ from typing import Literal
 
 from address import verify_address
 from dlgen import generate_dl
-from names import _norm, resolve_name, tokenize_name
+from names import _norm, parse_dl, resolve_name, tokenize_name
 from schemas import Person
 
 # ---------- титулы ----------
@@ -176,22 +176,79 @@ def _person_tokens(p: Person) -> list[str]:
     return toks
 
 
+def _restore_mc_prefix(text: str, raw_text: str) -> str:
+    """Восстанавливает префикс Mc..., если в raw_text было Mc..., а LLM заменила на Mac..."""
+    if not text or not raw_text:
+        return text
+    raw_words = re.findall(r"[A-Za-z][A-Za-z'\-’]*", raw_text)
+    mc_tails = {_norm(w)[2:] for w in raw_words if _norm(w).startswith("mc") and len(_norm(w)) > 2}
+    if not mc_tails:
+        return text
+    mac_tails = {_norm(w)[3:] for w in raw_words if _norm(w).startswith("mac") and len(_norm(w)) > 3}
+    valid_tails = mc_tails - mac_tails
+    if not valid_tails:
+        return text
+
+    def _repl(m: re.Match[str]) -> str:
+        w = m.group(0)
+        nw = _norm(w)
+        if nw.startswith("mac") and len(nw) > 3 and nw[3:] in valid_tails and w[:3].lower() == "mac":
+            tail = w[3:]
+            if w.isupper() or w.islower() or tail.islower():
+                tail = tail[:1].upper() + tail[1:].lower()
+            return "Mc" + tail
+        return w
+
+    return re.sub(r"[A-Za-z][A-Za-z'\-’]*", _repl, text)
+
+
+def _infer_explicit_marker(raw_text: str, llm_last: str) -> str:
+    """Страховочное распознавание явных меток или формата «SURNAME, First...» по raw_text."""
+    if not raw_text:
+        return ""
+    if re.search(
+        r"(?im)^\s*(?:FIRST\s+NAME|MIDDLE\s+NAME|LAST\s+NAME|Surname|Forename|Family\s+name)\s*:",
+        raw_text,
+    ):
+        return "label"
+    if llm_last:
+        llm_last_n = _norm(llm_last)
+        if llm_last_n:
+            for line in raw_text.splitlines():
+                if "," in line:
+                    head = line.split(",", 1)[0].strip()
+                    if _norm(head) == llm_last_n:
+                        return "comma"
+    return ""
+
+
 async def build_block_details(
     p: Person, raw_text: str = ""
 ) -> tuple[str, Literal["M", "F", "U"], str, str]:
     """Собирает итоговый блок и возвращает (full_block, gender, dob, display_name)."""
-    tokens = _person_tokens(p)
-    llm_last = (
+    tokens = [_restore_mc_prefix(t, raw_text) for t in _person_tokens(p)]
+    raw_last = (
         (p.last_name.strip() or p.surname_guess.strip())
         if p.surname_marker == "label"
         else (p.surname_guess.strip() or p.last_name.strip())
     )
+    llm_last = _restore_mc_prefix(raw_last, raw_text)
+    llm_first = _restore_mc_prefix(p.first_name, raw_text)
+    llm_middle = _restore_mc_prefix(p.middle_names, raw_text)
+    explicit = p.surname_marker or _infer_explicit_marker(raw_text, llm_last)
+    dl = parse_dl(p.dl_number) or parse_dl(raw_text)
+
     nm = resolve_name(
-        tokens, dl=None, llm_last=llm_last,
-        explicit=p.surname_marker, llm_first=p.first_name,
+        tokens,
+        dl=dl,
+        llm_last=llm_last,
+        explicit=explicit,
+        llm_first=llm_first,
+        llm_middle=llm_middle,
+        warn_dl_mismatch=False,
     )
 
-    gender = nm.gender if nm.gender != "U" else p.gender
+    gender = p.gender if p.gender in ("M", "F") else nm.gender
     title = _clean_title(p.title)
     if gender not in ("M", "F"):          # LLM не определила пол — берём из титула
         gender = _TITLE_GENDER.get(title, gender)
