@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from posttowns import is_county, norm_place, resolve_post_town
+from posttowns import extract_outcode, is_county, norm_place, resolve_post_town
 
 log = logging.getLogger("address")
 
@@ -41,6 +41,10 @@ _TIMEOUT = httpx.Timeout(15.0)
 
 _POSTCODE_RE = re.compile(
     r"\b(GIR\s?0AA|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})\b", re.IGNORECASE
+)
+_POSTCODE_FUZZY_RE = re.compile(
+    r"(?:^|[,\s])\b(GIR\s?[0OQ]AA|[A-Z]{1,2}\d[A-Z\d]?\s?[\dOIBSZLQ][A-Z]{2})\s*$",
+    re.IGNORECASE,
 )
 _STREET_WORDS = ("road|street|lane|avenue|drive|close|court|gardens|place|crescent|square|terrace|grove|"
                  "park|way|walk|hill|row|mews|rise|view|green|parade|rd|st|ave|ln|dr|ct|cl|gdns")
@@ -134,8 +138,8 @@ def _join(flat: str, number: str, street: str, town: str, pc: str, locality: str
 
     town_upper = TOWN_UPPER or os.getenv("ADDRESS_TOWN_UPPERCASE", "0").strip().lower() in {"1", "true", "yes"}
     town_fmt = town.upper() if town_upper else town
-    line1 = " ".join(x for x in (number, street, locality) if x)
-    parts = [p for p in (flat, line1, town_fmt, pc) if p]
+    line1 = " ".join(x for x in (number, street) if x)
+    parts = [p for p in (flat, line1, locality, town_fmt, pc) if p]
     return ", ".join(parts)
 
 
@@ -212,8 +216,8 @@ async def _nominatim(client, params: dict) -> list[dict]:
             await asyncio.sleep(wait)
         r = await _get(
             client, "https://nominatim.openstreetmap.org/search",
-            params={**params, "format": "jsonv2", "addressdetails": 1,
-                    "countrycodes": "gb", "limit": 10},
+            params={"countrycodes": "gb", **params, "format": "jsonv2",
+                    "addressdetails": 1, "limit": 10},
         )
         _nom_last = time.monotonic()
     if r is not None and r.status_code == 200:
@@ -400,16 +404,53 @@ async def _lr_verify(client, pc, flat, number, street, town_in, notes, locality_
         return AddressResult("CONFIRMED", _join(flat, number, name, town, pc, locality=loc), notes)
     if not number:
         return AddressResult("STREET_OK", _join(flat, "", name, town, pc, locality=loc), notes)
-    # дом с таким номером на этой улице под ЭТИМ посткодом не найден: ищем под другим
-    alt = await _lr_by_street(client, best, town_in, number)
-    alt = [r for r in alt if r.get("pc") and r["pc"] != pc]
-    if alt:
-        npc = alt[0]["pc"]
-        notes.append(f"Дом {number} на {name} числится под посткодом {npc}, а не {pc} — посткод исправлен")
-        return AddressResult("CONFIRMED", _join(flat, number, name, town, npc, locality=loc), notes)
+    # дом с таким номером на этой улице под ЭТИМ посткодом не найден:
+    # 1) допроверка дома через OSM в точке pc (если есть координаты)
+    lat = (pc_info or {}).get("latitude")
+    lon = (pc_info or {}).get("longitude")
+    if lat is not None and lon is not None:
+        found_osm, house_osm, house_pc, _ = await _osm_check(client, lat, lon, number, name, pc, town)
+        if found_osm and house_osm:
+            if house_pc and format_postcode(house_pc) != pc:
+                notes.append(f"В OSM этот дом числится под посткодом {format_postcode(house_pc)}")
+            notes.append("Улица подтверждена в HM Land Registry, дом найден в OSM")
+            return AddressResult("CONFIRMED", _join(flat, number, name, town, pc, locality=loc), notes)
+
+    # 2) проверяем близкие альтернативные посткоды только для подсказки в notes (pc не меняем)
+    alt = await _lr_by_street(client, best, town_in or town, number)
+    unique_alt: list[str] = []
+    for r in alt:
+        raw_npc = r.get("pc")
+        if not raw_npc:
+            continue
+        npc = format_postcode(raw_npc)
+        if npc != pc and npc not in unique_alt:
+            unique_alt.append(npc)
+
+    pc_outcode = extract_outcode(pc)
+    nearby_hint = ""
+    foreign_checked = 0
+    for npc in unique_alt:
+        if pc_outcode and extract_outcode(npc) == pc_outcode:
+            nearby_hint = npc
+            break
+        if lat is not None and lon is not None and foreign_checked < 3:
+            foreign_checked += 1
+            alt_info = await lookup_postcode(client, npc)
+            if (
+                alt_info
+                and alt_info.get("latitude") is not None
+                and alt_info.get("longitude") is not None
+                and _haversine(lat, lon, alt_info["latitude"], alt_info["longitude"]) <= 500
+            ):
+                nearby_hint = npc
+                break
+
     notes.append(f"Посткод и улица реальны, но дома {number} в реестре нет "
                  f"(на этой улице под {pc} есть: {', '.join(others)}). Возможна ошибка в номере "
                  "либо дом не продавался с 1995 г.")
+    if nearby_hint:
+        notes.append(f"В реестре дом {number} на {name} также найден под близким посткодом {nearby_hint}")
     return AddressResult("STREET_OK", _join(flat, number, name, town, pc, locality=loc), notes)
 
 
@@ -516,6 +557,58 @@ async def _osm_check(client, lat: float, lon: float, number: str, street: str, p
     return None, False, "", ""
 
 
+async def _osm_text_check(client, number: str, street: str, pc: str, town: str):
+    """Текстовый поиск в Nominatim без координат (для Crown Dependencies: GY/JE/IM)."""
+    pc_up = pc.upper()
+    if pc_up.startswith("GY"):
+        countrycodes = "gg,gb"
+    elif pc_up.startswith("JE"):
+        countrycodes = "je,gb"
+    elif pc_up.startswith("IM"):
+        countrycodes = "im,gb"
+    else:
+        countrycodes = "gb,gg,je,im"
+
+    want = _expand(street)
+    n = number.upper().replace(" ", "")
+
+    if n:
+        queries = [f"{number} {street}, {pc}"]
+        if town:
+            queries.append(f"{number} {street}, {town}")
+        for q in queries:
+            res = await _nominatim(client, {"q": q, "countrycodes": countrycodes})
+            for r in res:
+                a = r.get("address", {})
+                road = a.get("road") or r.get("name", "")
+                if (
+                    a.get("house_number", "").upper().replace(" ", "") == n
+                    and road
+                    and _ssim(want, road) >= 0.85
+                ):
+                    return (
+                        road,
+                        True,
+                        a.get("postcode", ""),
+                        a.get("town") or a.get("city") or a.get("village") or "",
+                    )
+            if res:
+                break
+
+    q_street = f"{street}, {town or pc}"
+    for r in await _nominatim(client, {"q": q_street, "countrycodes": countrycodes}):
+        a = r.get("address", {})
+        road = a.get("road") or r.get("name", "")
+        if road and _ssim(want, road) >= 0.85:
+            return (
+                road,
+                False,
+                "",
+                a.get("town") or a.get("city") or a.get("village") or "",
+            )
+    return None, False, "", ""
+
+
 async def _free_lookup(client, pc: str, pc_info: dict | None, flat, number, street, town_in, notes, locality_in=""):
     """Свободная проверка. Возвращает AddressResult."""
     lat = lon = None
@@ -540,15 +633,24 @@ async def _free_lookup(client, pc: str, pc_info: dict | None, flat, number, stre
         out = _join(flat, number, "", town, pc, locality=loc)
         return AddressResult("STREET_OK", out, notes)
 
-    if lat is None:
-        return AddressResult("NOT_FOUND", "", notes + ["Нет координат посткода для проверки улицы"])
-
-    found, house, house_pc, house_town = await _osm_check(client, lat, lon, number, street, pc, town_in)
-    if not found:
-        return AddressResult(
-            "NOT_FOUND", "",
-            notes + [f"Улица «{street}» не найдена рядом с посткодом {pc}. "
-                     "Либо ошибка в улице/посткоде, либо такого адреса нет."])
+    if lat is None or lon is None:
+        if pc_info is None:
+            return AddressResult("NOT_FOUND", "", notes + ["Нет координат посткода для проверки улицы"])
+        loc, town = _resolve_locality_and_town(pc, town_in, locality_in, pc_info=pc_info)
+        found, house, house_pc, house_town = await _osm_text_check(client, number, street, pc, town)
+        if not found:
+            notes.append(
+                "Координаты посткода недоступны (Crown Dependencies) — "
+                "посткод и Post Town подтверждены, улицу не удалось проверить по карте"
+            )
+            return AddressResult("STREET_OK", _join(flat, number, street, town, pc, locality=loc), notes)
+    else:
+        found, house, house_pc, house_town = await _osm_check(client, lat, lon, number, street, pc, town_in)
+        if not found:
+            return AddressResult(
+                "NOT_FOUND", "",
+                notes + [f"Улица «{street}» не найдена рядом с посткодом {pc}. "
+                         "Либо ошибка в улице/посткоде, либо такого адреса нет."])
 
     if _ssim(street, found) < 0.97 or _expand(street).lower() != found.lower():
         notes.append(f"Улица исправлена: «{street}» → «{found}»")
@@ -574,13 +676,20 @@ def _pc_variants(pc: str) -> list[str]:
     raw = re.sub(r"\s+", "", pc).upper()
     if len(raw) < 5:
         return []
-    out, swap = set(), {"O": "0", "0": "O", "I": "1", "1": "I", "S": "5", "5": "S",
-                        "B": "8", "8": "B", "Z": "2", "2": "Z", "L": "1", "Q": "0"}
-    for i, ch in enumerate(raw):
+    swap = {"O": "0", "0": "O", "I": "1", "1": "I", "S": "5", "5": "S",
+            "B": "8", "8": "B", "Z": "2", "2": "Z", "L": "1", "Q": "0"}
+    inward_idx = len(raw) - 3
+    indices = [inward_idx] + [i for i in range(len(raw)) if i != inward_idx]
+    out: list[str] = []
+    seen: set[str] = set()
+    for i in indices:
+        ch = raw[i]
         if ch in swap:
-            v = raw[:i] + swap[ch] + raw[i + 1:]
-            out.add(format_postcode(v))
-    return list(out)
+            v = format_postcode(raw[:i] + swap[ch] + raw[i + 1:])
+            if _POSTCODE_RE.fullmatch(v) and v not in seen:
+                seen.add(v)
+                out.append(v)
+    return out
 
 
 async def _restore_postcode(client, pc, number, street, town):
@@ -623,11 +732,15 @@ async def verify_address(
 
     raw = _COUNTRY_TAIL.sub("", raw)
     # посткод из явного поля или из сырой строки
-    pc_text = postcode or (_POSTCODE_RE.search(raw).group(0) if _POSTCODE_RE.search(raw) else "")
+    m_pc = _POSTCODE_RE.search(raw)
+    m_fuzzy = None if (postcode or m_pc) else _POSTCODE_FUZZY_RE.search(raw)
+    pc_text = postcode or (m_pc.group(0) if m_pc else (m_fuzzy.group(1) if m_fuzzy else ""))
     pc = format_postcode(pc_text) if pc_text else ""
 
     if not street and raw:      # LLM не разобрала — берём «как есть», чистим
         rest = _POSTCODE_RE.sub("", raw)
+        if m_fuzzy:
+            rest = rest[:m_fuzzy.start(1)] + rest[m_fuzzy.end(1):]
         parts = [p.strip() for p in re.split(r"[,\n]+", rest) if p.strip()]
         if parts:
             m = re.match(r"^(\d+[A-Za-z]?)\s+(.+)$", parts[0])
