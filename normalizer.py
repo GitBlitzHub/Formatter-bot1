@@ -89,7 +89,7 @@ def normalize_dob(raw: str) -> str:
         return ""
 
     s = str(raw).strip()
-    s = re.sub(r"(\d{1,2})(st|nd|rd|th)\b", r"\1", s, flags=re.I)
+    s = re.sub(r"(\d{1,2})(st|nd|rd|th)\b", r"\1", s, flags=re.IGNORECASE)
     s = s.replace(",", " ")
     s = re.sub(r"\s+", " ", s).strip()
 

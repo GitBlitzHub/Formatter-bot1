@@ -56,8 +56,10 @@ SYSTEM_PROMPT = """
 8. address — адрес ОДНОЙ строкой как во вводе, только почисти запятые/пробелы и
    убери страну. НЕ ПРИДУМЫВАЙ и не «дописывай» улицу, город (Post Town) или посткод.
    Дополнительно разбери адрес на части (что есть в тексте — иначе ""):
-   addr_flat (Flat 2 / Apartment 5 / название дома), addr_number (35, 12A),
-   addr_street, addr_locality (деревня/пригород/район, если явно указан во вводе отдельно от города),
+   addr_flat (квартира Flat 2 / Apartment 5 И/ИЛИ название дома/коттеджа/фермы без номера: Woodlands, Holly Cottage, Hambleton View, Flat 16, Stephenson House),
+   addr_number (номер или диапазон: 35, 12A, 30-32, в т.ч. если после номера стоит запятая: "86, St. David's Road" -> addr_number: "86", addr_street: "St. David's Road"),
+   addr_street (ТОЛЬКО название улицы, без названия дома перед ней и без деревни/пригорода после неё),
+   addr_locality (деревня/пригород/район, если явно указан во вводе отдельно от города),
    addr_town (город, если указан во вводе), addr_postcode (как написано, даже с опечаткой).
    Графства и административные округа (counties: Surrey, Kent, Hampshire, Herts, Beds,
    County Durham, London Borough of ... и т.д.) НЕ включай в addr_town и addr_locality
@@ -112,6 +114,14 @@ SYSTEM_PROMPT = """
 "surname_guess":"McDonald","surname_marker":"label","first_name":"Fiona","middle_names":"Clare",
 "last_name":"McDonald","dob":"15.10.1970","dl_number":"MACDO760150FC9AA 01",
 "address":"","addr_flat":"","addr_number":"","addr_street":"","addr_town":"","addr_postcode":""}]}
+
+Ввод (дом без номера и locality без запятой):
+"John Smith, 01/02/1980, Woodlands vyse road boughton, Northampton, NN2 8SE"
+Вывод:
+{"people":[{"title":"","gender":"M","name_tokens":["John","Smith"],
+"surname_guess":"Smith","surname_marker":"","first_name":"John","middle_names":"",
+"last_name":"Smith","dob":"01.02.1980","dl_number":"","address":"Woodlands vyse road boughton, Northampton, NN2 8SE",
+"addr_flat":"Woodlands","addr_number":"","addr_street":"Vyse Road","addr_locality":"Boughton","addr_town":"Northampton","addr_postcode":"NN2 8SE"}]}
 """.strip()
 
 
