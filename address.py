@@ -209,6 +209,21 @@ def _join(flat: str, number: str, street: str, town: str, pc: str, locality: str
     return ", ".join(parts)
 
 
+def _is_redundant_admin_district(name: str, pc_info: dict | None) -> bool:
+    if not name or not pc_info:
+        return False
+    admin_dist = pc_info.get("admin_district") or ""
+    if not admin_dist:
+        return False
+    np_name = norm_place(name)
+    parish = pc_info.get("parish") or ""
+    bua = pc_info.get("bua") or ""
+    return (
+        np_name == norm_place(admin_dist)
+        and np_name not in {norm_place(parish), norm_place(bua)}
+    )
+
+
 def _resolve_locality_and_town(
     pc: str,
     town_in: str,
@@ -245,20 +260,14 @@ def _resolve_locality_and_town(
             prefix = _clean_part(" ".join(w_in[:-len(w_pt)]))
             if prefix and not is_county(prefix, pc):
                 loc = prefix
-        if not loc:
-            admin_dist = (pc_info or {}).get("admin_district") or ""
-            parish = (pc_info or {}).get("parish") or ""
-            bua = (pc_info or {}).get("bua") or ""
-            if (
-                admin_dist
-                and np_town_in == norm_place(admin_dist)
-                and np_town_in not in {norm_place(parish), norm_place(bua)}
-            ):
-                loc = ""
-            else:
-                loc = _clean_part(town_in)
+        if not loc and not _is_redundant_admin_district(town_in, pc_info):
+            loc = _clean_part(town_in)
     if not loc and lr_locality and norm_place(lr_locality) != norm_place(post_town):
         loc = _title(_clean_part(lr_locality))
+    if (post_town and norm_place(post_town) == "london") or (
+        loc and _is_redundant_admin_district(loc, pc_info)
+    ):
+        loc = ""
     if loc and post_town and norm_place(loc) == norm_place(post_town):
         loc = ""
     if loc and is_county(loc, pc):
