@@ -30,7 +30,13 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from posttowns import extract_outcode, is_county, norm_place, resolve_post_town
+from posttowns import (
+    extract_outcode,
+    get_post_town_candidates,
+    is_county,
+    norm_place,
+    resolve_post_town,
+)
 
 log = logging.getLogger("address")
 
@@ -48,7 +54,7 @@ _POSTCODE_FUZZY_RE = re.compile(
 )
 _STRONG_STREET_WORDS = (
     "road|street|lane|avenue|drive|way|walk|close|crescent|grove|hill|row|mews|rise|parade|"
-    "highway|alley|boulevard|rd|st|ave|av|ln|dr|cl|cres|gr|hwy|pde"
+    "highway|alley|boulevard|rd|ave|av|ln|dr|cl|cres|gr|hwy|pde"
 )
 _WEAK_STREET_WORDS = "view|court|gardens|park|place|square|terrace|green|ct|gdns|pl|sq|ter|tce|pk"
 _STREET_WORDS = f"{_STRONG_STREET_WORDS}|{_WEAK_STREET_WORDS}"
@@ -59,12 +65,21 @@ _BUILDING_WORDS = (
 )
 _HOUSE_NUM_RE = r"\d+[A-Za-z]?(?:\s*[-–/]\s*\d+[A-Za-z]?)?"
 _STREET_MODIFIER_WORDS = {"north", "south", "east", "west", "central", "upper", "lower", "new", "old"}
+_MODIFIERS_ALT = "|".join(sorted(_STREET_MODIFIER_WORDS))
+_ST_SUFFIX_RE = re.compile(
+    rf"(?<=\S)\s+\bst\.?(?=$|[\s,]+(?:{_MODIFIERS_ALT})\b)",
+    re.IGNORECASE,
+)
 _FLAT_PREFIX_RE = re.compile(r"^(?:flat|apartment|apt|unit|suite|room)\b", re.IGNORECASE)
 _ORDINAL_RE = re.compile(r"^\d+(?:st|nd|rd|th)\b", re.IGNORECASE)
 _COUNTRY_TAIL = re.compile(
     r"[\s,]*\b(united kingdom|uk|u\.k\.|great britain|gb|england|scotland|wales|northern ireland)\b\.?[\s,]*$",
     re.IGNORECASE,
 )
+_UK_COUNTRIES = frozenset({
+    "united kingdom", "uk", "u k", "great britain", "gb", "g b",
+    "england", "scotland", "wales", "northern ireland",
+})
 
 
 @dataclass
@@ -107,9 +122,44 @@ _ABBR = {
 }
 
 
+def _is_uk_country(s: str) -> bool:
+    return norm_place(s) in _UK_COUNTRIES
+
+
+def _is_county_or_country(s: str, pc: str = "") -> bool:
+    return _is_uk_country(s) or (bool(pc) and is_county(s, pc))
+
+
+def _canon_saint(s: str) -> str:
+    return re.sub(r"\bSt\.?(?=\s+[A-Za-z])", "St.", s or "")
+
+
+def _clean_locality(s: str) -> str:
+    s = re.sub(r"\s*\([^)]*\)", "", s or "")
+    s = _clean_part(s)
+    return _canon_saint(s) if s else ""
+
+
 def _expand(street: str) -> str:
-    words = street.replace(".", "").split()
-    return " ".join(_ABBR.get(w.lower(), w) for w in words)
+    words = street.split()
+    out = []
+    for i, w in enumerate(words):
+        clean = w.rstrip(".").lower()
+        if clean == "st":
+            is_last = i == len(words) - 1
+            next_mod = (
+                i + 1 < len(words)
+                and words[i + 1].rstrip(".,").lower() in _STREET_MODIFIER_WORDS
+            )
+            if i > 0 and (is_last or next_mod):
+                out.append("street")
+            else:
+                out.append(w)
+        elif clean in _ABBR:
+            out.append(_ABBR[clean])
+        else:
+            out.append(w)
+    return " ".join(out)
 
 
 def _ssim(a: str, b: str) -> float:
@@ -195,7 +245,7 @@ def _join(flat: str, number: str, street: str, town: str, pc: str, locality: str
 
     if locality and town and norm_place(locality) == norm_place(town):
         locality = ""
-    if locality and pc and is_county(locality, pc):
+    if locality and _is_county_or_country(locality, pc):
         locality = ""
     if locality and street:
         ns, nl = norm_place(street), norm_place(locality)
@@ -241,21 +291,25 @@ def _resolve_locality_and_town(
     osm_town: str = "",
     lr_matched: bool = False,
 ) -> tuple[str, str]:
-    if town_in and is_county(town_in, pc):
+    locality_in = _clean_locality(locality_in)
+    lr_locality = _clean_locality(lr_locality)
+    if town_in and _is_county_or_country(town_in, pc):
         town_in = ""
-    if locality_in and is_county(locality_in, pc):
+    if locality_in and _is_county_or_country(locality_in, pc):
         locality_in = ""
-    if lr_locality and is_county(lr_locality, pc):
+    if lr_locality and _is_county_or_country(lr_locality, pc):
         lr_locality = ""
-    if osm_town and is_county(osm_town, pc):
+    if osm_town and _is_county_or_country(osm_town, pc):
         osm_town = ""
 
     post_town = resolve_post_town(
         pc, town_in=town_in, lr_town=lr_town, pc_info=pc_info, osm_town=osm_town,
     )
+    if post_town:
+        post_town = _canon_saint(post_town)
     if lr_locality and post_town and norm_place(lr_locality) == norm_place(post_town):
         lr_locality = ""
-    loc = _clean_part(locality_in)
+    loc = _clean_locality(locality_in)
     if not loc and town_in and norm_place(town_in) != norm_place(post_town):
         np_town_in = norm_place(town_in)
         np_post_town = norm_place(post_town)
@@ -267,20 +321,20 @@ def _resolve_locality_and_town(
             and len(w_in) > len(w_pt)
             and norm_place(" ".join(w_in[-len(w_pt):])) == np_post_town
         ):
-            prefix = _clean_part(" ".join(w_in[:-len(w_pt)]))
-            if prefix and not is_county(prefix, pc):
+            prefix = _clean_locality(" ".join(w_in[:-len(w_pt)]))
+            if prefix and not _is_county_or_country(prefix, pc):
                 loc = prefix
         if not loc and not _is_redundant_admin_district(town_in, pc_info):
-            loc = _clean_part(town_in)
-    if not loc and lr_locality and norm_place(lr_locality) != norm_place(post_town):
-        loc = _title(_clean_part(lr_locality))
+            loc = _clean_locality(town_in)
+    if (lr_matched or not loc) and lr_locality and norm_place(lr_locality) != norm_place(post_town):
+        loc = _clean_locality(_title(lr_locality))
     if (post_town and norm_place(post_town) == "london") or (
         loc and _is_redundant_admin_district(loc, pc_info)
     ):
         loc = ""
     if loc and post_town and norm_place(loc) == norm_place(post_town):
         loc = ""
-    if loc and is_county(loc, pc):
+    if loc and _is_county_or_country(loc, pc):
         loc = ""
     if lr_matched and not lr_locality and loc:
         parish = (pc_info or {}).get("parish") or ""
@@ -367,6 +421,52 @@ async def _terminated(client, pc: str) -> bool:
 
 # ----------------------------------------------- 1. PAF (Ideal Postcodes) ----
 
+def _extract_unit_nums(s: str) -> set[str]:
+    return set(re.findall(r"\b\d+[A-Za-z]?\b", (s or "").upper()))
+
+
+def _flat_component_score(flat: str, saon: str, building_name: str = "") -> float:
+    flat_parts = [_clean_part(x) for x in (flat or "").split(",") if _clean_part(x)]
+    if not flat_parts:
+        return 0.0
+
+    def _comp_score(comp: str) -> float:
+        comp = _clean_part(comp)
+        if not comp:
+            return 0.0
+        nums_c = _extract_unit_nums(comp)
+        best = 0.0
+        for p in flat_parts:
+            sc = _sim(p, comp)
+            nums_p = _extract_unit_nums(p)
+            if nums_p and nums_c and nums_p != nums_c:
+                sc = min(sc, 0.3)
+            best = max(best, sc)
+        return best
+
+    s_saon = _comp_score(saon)
+    s_bldg = _comp_score(building_name)
+    if saon and building_name:
+        return 0.7 * s_saon + 0.3 * s_bldg
+    return s_saon if saon else s_bldg
+
+
+def _split_compound_paon(paon: str) -> tuple[str, str]:
+    p = _clean_part(paon)
+    if not p:
+        return "", ""
+    if "," in p:
+        parts = [_clean_part(x) for x in p.split(",") if _clean_part(x)]
+        nums = [x for x in parts if _NUM_ONLY_RE.fullmatch(x)]
+        names = [x for x in parts if not _NUM_ONLY_RE.fullmatch(x)]
+        if nums:
+            return ", ".join(names), nums[0]
+        return p, ""
+    if _NUM_ONLY_RE.fullmatch(p):
+        return "", p
+    return p, ""
+
+
 async def _paf_lookup(client, pc: str, flat: str, number: str, street: str):
     """Возвращает (строка_адреса | None, [заметки]) или None если сервис недоступен."""
     r = await _get(client, f"https://api.ideal-postcodes.co.uk/v1/postcodes/{pc.replace(' ', '')}",
@@ -385,6 +485,7 @@ async def _paf_lookup(client, pc: str, flat: str, number: str, street: str):
         s = 0.0
         a_num = _norm_house_num(a.get("building_number") or "")
         a_name = (a.get("building_name") or "")
+        a_sub = (a.get("sub_building_name") or "")
         a_thor = a.get("thoroughfare") or a.get("dependant_thoroughfare") or ""
         if num:
             if a_num == num:
@@ -393,9 +494,8 @@ async def _paf_lookup(client, pc: str, flat: str, number: str, street: str):
                 s += 1.5
         if street:
             s += _sim(_expand(street), a_thor)
-        if flat:
-            sub = (a.get("sub_building_name") or "") + " " + a_name
-            s += 1.5 * _sim(flat, sub) if sub.strip() else 0
+        if flat and (a_sub or a_name):
+            s += 1.5 * _flat_component_score(flat, a_sub, a_name)
         if s > best_s:
             best, best_s = a, s
     if not best:
@@ -420,10 +520,12 @@ async def _paf_lookup(client, pc: str, flat: str, number: str, street: str):
 # и ни разу не продававшиеся объекты отсутствуют — отсутствие не доказывает «нет дома».
 
 _LR_URL = "https://landregistry.data.gov.uk/landregistry/query"
-_LR_TIMEOUT = httpx.Timeout(4.0)
+_LR_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 _LR_CACHE: dict[str, list[dict]] = {}
 _LR_DOWN_UNTIL = 0.0
-_LR_COOLDOWN_SEC = 60.0
+_LR_COOLDOWN_SEC = 20.0
+_LR_CONSECUTIVE_FAILS = 0
+_LR_FAIL_THRESHOLD = 3
 
 
 def _sq(v: str) -> str:
@@ -431,7 +533,7 @@ def _sq(v: str) -> str:
 
 
 async def _lr_query(client, where: str, key: str) -> list[dict]:
-    global _LR_DOWN_UNTIL
+    global _LR_DOWN_UNTIL, _LR_CONSECUTIVE_FAILS
     if key in _LR_CACHE:
         return _LR_CACHE[key]
     if time.monotonic() < _LR_DOWN_UNTIL:
@@ -439,31 +541,38 @@ async def _lr_query(client, where: str, key: str) -> list[dict]:
     q = ("PREFIX lrcommon: <http://landregistry.data.gov.uk/def/common/>\n"
          "SELECT DISTINCT ?paon ?saon ?street ?town ?locality ?pc WHERE {\n" + where +
          "\n OPTIONAL{?a lrcommon:paon ?paon} OPTIONAL{?a lrcommon:saon ?saon}"
-         "\n ?a lrcommon:street ?street . OPTIONAL{?a lrcommon:town ?town}"
+         "\n OPTIONAL{?a lrcommon:street ?street} OPTIONAL{?a lrcommon:town ?town}"
          "\n OPTIONAL{?a lrcommon:locality ?locality}"
          "\n ?a lrcommon:postcode ?pc } LIMIT 400")
-    try:
-        r = await client.get(
-            _LR_URL,
-            params={"query": q},
-            headers={"Accept": "application/sparql-results+json"},
-            timeout=_LR_TIMEOUT,
-        )
-    except (httpx.TimeoutException, httpx.TransportError) as e:
-        log.warning("HTTP %s: %s", _LR_URL, e)
-        _LR_DOWN_UNTIL = time.monotonic() + _LR_COOLDOWN_SEC
-        return []
-    rows: list[dict] = []
-    if r is not None and r.status_code == 200:
+    r = None
+    for attempt in range(2):
         try:
-            for b in r.json()["results"]["bindings"]:
-                rows.append({k: b[k]["value"] for k in b})
-        except (ValueError, KeyError):
-            rows = []
-        _LR_CACHE[key] = rows
-    elif r is None or r.status_code >= 500:
+            r = await client.get(
+                _LR_URL,
+                params={"query": q},
+                headers={"Accept": "application/sparql-results+json"},
+                timeout=_LR_TIMEOUT,
+            )
+            if r is not None and r.status_code == 200:
+                _LR_CONSECUTIVE_FAILS = 0
+                rows: list[dict] = []
+                try:
+                    for b in r.json()["results"]["bindings"]:
+                        rows.append({k: b[k]["value"] for k in b})
+                except (ValueError, KeyError):
+                    rows = []
+                _LR_CACHE[key] = rows
+                return rows
+            if r is not None and r.status_code not in (429, 502, 503, 504) and r.status_code < 500:
+                return []
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            log.warning("HTTP %s: %s", _LR_URL, e)
+        if attempt == 0:
+            await asyncio.sleep(0.5)
+    _LR_CONSECUTIVE_FAILS += 1
+    if _LR_CONSECUTIVE_FAILS >= _LR_FAIL_THRESHOLD:
         _LR_DOWN_UNTIL = time.monotonic() + _LR_COOLDOWN_SEC
-    return rows
+    return []
 
 
 async def _lr_by_postcode(client, pc: str) -> list[dict]:
@@ -486,33 +595,55 @@ def _lr_match(rows: list[dict], flat: str, number: str, street: str):
     if street and (not best or _ssim(_expand(street), best) < 0.8):
         return None, None, []
     n = _norm_house_num(number)
-    same = [r for r in rows if best is None or r.get("street") == best]
+    if street:
+        same = [r for r in rows if r.get("street") == best]
+    else:
+        same = [r for r in rows if not r.get("street")] or list(rows)
     hit = None
+    best_score = -1.0
     if n:
         for r in same:
-            if _norm_house_num(r.get("paon", "")) == n:
-                if flat and r.get("saon") and _sim(flat, r["saon"]) < 0.6:
-                    hit = hit or None
-                    continue
-                hit = r
-                break
+            paon = r.get("paon", "")
+            _, p_num = _split_compound_paon(paon)
+            if _norm_house_num(paon) == n or (p_num and _norm_house_num(p_num) == n):
+                saon = r.get("saon", "")
+                if flat and saon:
+                    sc = _flat_component_score(flat, saon)
+                    if sc < 0.6:
+                        continue
+                else:
+                    sc = 0.5 if not saon else 0.1
+                if sc > best_score:
+                    best_score = sc
+                    hit = r
     elif flat:
         flat_parts = {norm_place(x) for x in flat.split(",") if x.strip()}
         for r in same:
             paon = r.get("paon", "")
-            if paon and norm_place(paon) in flat_parts:
-                hit = r
-                break
+            p_name, _ = _split_compound_paon(paon)
+            if (paon and norm_place(paon) in flat_parts) or (
+                p_name and norm_place(p_name) in flat_parts
+            ):
+                saon = r.get("saon", "")
+                if saon:
+                    sc = _flat_component_score(flat, saon)
+                    if sc < 0.6:
+                        continue
+                else:
+                    sc = 0.5
+                if sc > best_score:
+                    best_score = sc
+                    hit = r
     others = sorted({r.get("paon", "") for r in same if r.get("paon")})[:12]
     return best, hit, others
 
 
 async def _lr_verify(client, pc, flat, number, street, town_in, notes, locality_in="", pc_info=None):
     rows = await _lr_by_postcode(client, pc)
-    if not rows or not street:
+    if not rows or (not street and not flat):
         return None
     best, hit, others = _lr_match(rows, flat, number, street)
-    if best is None:
+    if street and best is None:
         streets = {r["street"] for r in rows if "street" in r}
         sub = _extract_street_subphrase(street, streets)
         if sub is None:
@@ -520,30 +651,21 @@ async def _lr_verify(client, pc, flat, number, street, town_in, notes, locality_
         prefix, matched_street, suffix = sub
         if prefix:
             flat = _append_flat(flat, _title(prefix))
-        if suffix and not locality_in and not is_county(suffix, pc) and not (
+        if suffix and not locality_in and not _is_county_or_country(suffix, pc) and not (
             town_in and norm_place(suffix) == norm_place(town_in)
         ):
             locality_in = _title(suffix)
-        best = matched_street
-        n = _norm_house_num(number)
-        same = [r for r in rows if r.get("street") == best]
-        hit = None
-        if n:
-            for r in same:
-                if _norm_house_num(r.get("paon", "")) == n:
-                    if flat and r.get("saon") and _sim(flat, r["saon"]) < 0.6:
-                        continue
-                    hit = r
-                    break
-        elif flat:
-            flat_parts = {norm_place(x) for x in flat.split(",") if x.strip()}
-            for r in same:
-                paon = r.get("paon", "")
-                if paon and norm_place(paon) in flat_parts:
-                    hit = r
-                    break
-        others = sorted({r.get("paon", "") for r in same if r.get("paon")})[:12]
-    lr_town = _title(next((r.get("town", "") for r in rows if r.get("street") == best and r.get("town")), ""))
+        best, hit, others = _lr_match(rows, flat, number, matched_street)
+        if best is None:
+            best = matched_street
+    if hit and not number:
+        _, p_num = _split_compound_paon(hit.get("paon", ""))
+        if p_num:
+            number = _clean_house_num_display(p_num)
+            notes.append(f"Номер дома {number} восстановлен из реестра HM Land Registry")
+    lr_town = _title(
+        next((r.get("town", "") for r in rows if (not best or r.get("street") == best) and r.get("town")), "")
+    )
     lr_town_norm = norm_place(lr_town)
     if hit and hit.get("locality") and (not lr_town_norm or norm_place(hit["locality"]) != lr_town_norm):
         raw_lr_loc = hit["locality"]
@@ -552,7 +674,7 @@ async def _lr_verify(client, pc, flat, number, street, town_in, notes, locality_
             (
                 r.get("locality", "")
                 for r in rows
-                if r.get("street") == best
+                if (not best or r.get("street") == best)
                 and r.get("locality")
                 and (not lr_town_norm or norm_place(r.get("locality", "")) != lr_town_norm)
             ),
@@ -568,12 +690,14 @@ async def _lr_verify(client, pc, flat, number, street, town_in, notes, locality_
         pc_info=pc_info,
         lr_matched=True,
     )
-    name = _title(best)
-    if _expand(street).lower() != name.lower():
+    name = _title(best) if best else ""
+    if name and _expand(street).lower() != name.lower():
         notes.append(f"Улица исправлена: «{street}» → «{name}»")
     if hit:
         notes.append("Дом найден в открытом реестре HM Land Registry")
         return AddressResult("CONFIRMED", _join(flat, number, name, town, pc, locality=loc), notes)
+    if not name:
+        return None
     if not number:
         return AddressResult("STREET_OK", _join(flat, "", name, town, pc, locality=loc), notes)
     # дом с таким номером на этой улице под ЭТИМ посткодом не найден:
@@ -589,7 +713,7 @@ async def _lr_verify(client, pc, flat, number, street, town_in, notes, locality_
             return AddressResult("CONFIRMED", _join(flat, number, name, town, pc, locality=loc), notes)
 
     # 2) проверяем близкие альтернативные посткоды только для подсказки в notes (pc не меняем)
-    alt = await _lr_by_street(client, best, town_in or town, number)
+    alt = await _lr_by_street(client, best or "", town_in or town, number)
     unique_alt: list[str] = []
     for r in alt:
         raw_npc = r.get("pc")
@@ -835,7 +959,7 @@ async def _free_lookup(client, pc: str, pc_info: dict | None, flat, number, stre
             prefix, _, suffix = sub
             if prefix:
                 flat = _append_flat(flat, _title(prefix))
-            if suffix and not locality_in and not is_county(suffix, pc) and not (
+            if suffix and not locality_in and not _is_county_or_country(suffix, pc) and not (
                 town_in and norm_place(suffix) == norm_place(town_in)
             ):
                 locality_in = _title(suffix)
@@ -927,22 +1051,41 @@ def _split_house_num_prefix(s: str) -> tuple[str, str]:
     return "", txt
 
 
-def _select_street_idx(parts: list[str]) -> int:
+def _is_strong_street(s: str) -> bool:
+    return bool(_STRONG_STREET_RE.search(s) or _ST_SUFFIX_RE.search(s))
+
+
+def _any_street_matches(s: str) -> list[re.Match]:
+    matches = list(_ANY_STREET_RE.finditer(s)) + list(_ST_SUFFIX_RE.finditer(s))
+    matches.sort(key=lambda m: m.end())
+    return matches
+
+
+def _is_any_street(s: str) -> bool:
+    return bool(_ANY_STREET_RE.search(s) or _ST_SUFFIX_RE.search(s))
+
+
+def _select_street_idx(parts: list[str], pc: str = "") -> int:
+    town_cands = {norm_place(c) for c in get_post_town_candidates(pc)} if pc else set()
     for i, p in enumerate(parts):
         if not _FLAT_PREFIX_RE.match(p) and not _ORDINAL_RE.match(p) and _NUM_PREFIX_RE.match(p):
             return i
     for i, p in enumerate(parts):
-        if not _FLAT_PREFIX_RE.match(p) and _STRONG_STREET_RE.search(p):
+        if not _FLAT_PREFIX_RE.match(p) and _is_strong_street(p) and norm_place(p) not in town_cands:
             return i
     for i in range(len(parts) - 1, -1, -1):
         p = parts[i]
-        if _ANY_STREET_RE.search(p) and not (_BUILDING_RE.search(p) and not _STRONG_STREET_RE.search(p)):
+        if (
+            _is_any_street(p)
+            and not (_BUILDING_RE.search(p) and not _is_strong_street(p))
+            and norm_place(p) not in town_cands
+        ):
             return i
-    return 0
+    return -1
 
 
 def _split_street_tail(street: str, town: str, locality: str, pc: str) -> tuple[str, str, str]:
-    matches = list(_ANY_STREET_RE.finditer(street))
+    matches = _any_street_matches(street)
     if not matches:
         return street, town, locality
     last_m = matches[-1]
@@ -953,7 +1096,7 @@ def _split_street_tail(street: str, town: str, locality: str, pc: str) -> tuple[
     if first_tail_word in _STREET_MODIFIER_WORDS:
         return street, town, locality
     new_street = street[:last_m.end()].strip(" ,")
-    if not (pc and is_county(tail_after, pc)):
+    if not _is_county_or_country(tail_after, pc):
         if not town:
             town = tail_after
         elif not locality and norm_place(tail_after) != norm_place(town):
@@ -975,26 +1118,43 @@ def _parse_address_inputs(
         rest = _POSTCODE_RE.sub("", raw)
         if m_fuzzy:
             rest = rest[:m_fuzzy.start(1)] + rest[m_fuzzy.end(1):]
+        rest = _COUNTRY_TAIL.sub("", rest)
         parts = [p.strip() for p in re.split(r"[,\n]+", rest) if p.strip()]
         if parts:
             if _NUM_ONLY_RE.fullmatch(parts[0]) and len(parts) > 1:
                 if not number:
                     number = _clean_house_num_display(parts[0])
                 parts = parts[1:]
-            s_idx = _select_street_idx(parts)
-            if s_idx > 0:
-                flat = _append_flat(flat, ", ".join(parts[:s_idx]))
-            cand_street = parts[s_idx]
-            if not number:
-                num_p, cand_street = _split_house_num_prefix(cand_street)
-                if num_p:
-                    number = num_p
-            street = cand_street
-            tail = [p for p in parts[s_idx + 1:] if not (pc and is_county(p, pc))]
-            if tail and not town:
-                town = tail[-1]
-            if len(tail) > 1 and not locality:
-                locality = tail[-2]
+            s_idx = _select_street_idx(parts, pc)
+            if s_idx == -1 and len(parts) >= 2 and _BUILDING_RE.search(parts[0]):
+                b_end = 1
+                while b_end < len(parts) - 1 and (
+                    _BUILDING_RE.search(parts[b_end]) or _FLAT_PREFIX_RE.match(parts[b_end])
+                ):
+                    b_end += 1
+                flat = _append_flat(flat, ", ".join(parts[:b_end]))
+                street = ""
+                tail = [p for p in parts[b_end:] if not _is_county_or_country(p, pc)]
+                if tail and not town:
+                    town = tail[-1]
+                if len(tail) > 1 and not locality:
+                    locality = tail[-2]
+            else:
+                if s_idx == -1:
+                    s_idx = 0
+                if s_idx > 0:
+                    flat = _append_flat(flat, ", ".join(parts[:s_idx]))
+                cand_street = parts[s_idx]
+                if not number:
+                    num_p, cand_street = _split_house_num_prefix(cand_street)
+                    if num_p:
+                        number = num_p
+                street = cand_street
+                tail = [p for p in parts[s_idx + 1:] if not _is_county_or_country(p, pc)]
+                if tail and not town:
+                    town = tail[-1]
+                if len(tail) > 1 and not locality:
+                    locality = tail[-2]
     elif street:
         if "," in street:
             subparts = [p.strip() for p in street.split(",") if p.strip()]
@@ -1003,11 +1163,13 @@ def _parse_address_inputs(
                     if not number:
                         number = _clean_house_num_display(subparts[0])
                     subparts = subparts[1:]
-                s_idx = _select_street_idx(subparts)
+                s_idx = _select_street_idx(subparts, pc)
+                if s_idx == -1:
+                    s_idx = 0
                 if s_idx > 0:
                     flat = _append_flat(flat, ", ".join(subparts[:s_idx]))
                 street = subparts[s_idx]
-                sub_tail = [p for p in subparts[s_idx + 1:] if not (pc and is_county(p, pc))]
+                sub_tail = [p for p in subparts[s_idx + 1:] if not _is_county_or_country(p, pc)]
                 if sub_tail and not town:
                     town = sub_tail[-1]
                 if len(sub_tail) > 1 and not locality:
@@ -1044,11 +1206,10 @@ async def verify_address(
     number, street = number.strip(), _title(_expand(street.strip())) if street else ""
     flat, town = _title(flat.strip()), _title(town.strip())
     locality = _title(locality.strip())
-    if pc:
-        if town and is_county(town, pc):
-            town = ""
-        if locality and is_county(locality, pc):
-            locality = ""
+    if town and _is_county_or_country(town, pc):
+        town = ""
+    if locality and _is_county_or_country(locality, pc):
+        locality = ""
     notes: list[str] = []
 
     async with httpx.AsyncClient(timeout=_TIMEOUT, headers={"User-Agent": UA}) as client:
@@ -1073,11 +1234,10 @@ async def verify_address(
             pc, info = new_pc, new_info
             notes.append(why)
 
-        if pc:
-            if town and is_county(town, pc):
-                town = ""
-            if locality and is_county(locality, pc):
-                locality = ""
+        if town and _is_county_or_country(town, pc):
+            town = ""
+        if locality and _is_county_or_country(locality, pc):
+            locality = ""
 
         # PAF — приоритет
         if IDEAL_KEY:
