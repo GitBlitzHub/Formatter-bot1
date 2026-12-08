@@ -253,6 +253,8 @@ def _resolve_locality_and_town(
     post_town = resolve_post_town(
         pc, town_in=town_in, lr_town=lr_town, pc_info=pc_info, osm_town=osm_town,
     )
+    if lr_locality and post_town and norm_place(lr_locality) == norm_place(post_town):
+        lr_locality = ""
     loc = _clean_part(locality_in)
     if not loc and town_in and norm_place(town_in) != norm_place(post_town):
         np_town_in = norm_place(town_in)
@@ -542,7 +544,21 @@ async def _lr_verify(client, pc, flat, number, street, town_in, notes, locality_
                     break
         others = sorted({r.get("paon", "") for r in same if r.get("paon")})[:12]
     lr_town = _title(next((r.get("town", "") for r in rows if r.get("street") == best and r.get("town")), ""))
-    lr_locality = _title(next((r.get("locality", "") for r in rows if r.get("street") == best and r.get("locality")), ""))
+    lr_town_norm = norm_place(lr_town)
+    if hit and hit.get("locality") and (not lr_town_norm or norm_place(hit["locality"]) != lr_town_norm):
+        raw_lr_loc = hit["locality"]
+    else:
+        raw_lr_loc = next(
+            (
+                r.get("locality", "")
+                for r in rows
+                if r.get("street") == best
+                and r.get("locality")
+                and (not lr_town_norm or norm_place(r.get("locality", "")) != lr_town_norm)
+            ),
+            "",
+        )
+    lr_locality = _title(raw_lr_loc)
     loc, town = _resolve_locality_and_town(
         pc,
         town_in,
