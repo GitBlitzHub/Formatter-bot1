@@ -24,6 +24,7 @@ from aiogram.types import (
 )
 
 import config
+from address import extract_bare_address_strings
 from batch_store import (
     BatchSession,
     BatchStore,
@@ -41,6 +42,7 @@ from photo.crop import crop_uk
 from photo.faces import ModelsUnavailableError, NoFace
 from photo.phone_look import LookSettings, apply_phone_look, load_rgb
 from photo.store import MAX_FILE_BYTES, MAX_QUEUE, PhotoStore, QueuedPhoto
+from schemas import Person
 from vision_client import analyze_photo
 
 logging.basicConfig(
@@ -559,6 +561,10 @@ async def on_btn_help(m: Message):
     await cmd_help(m)
 
 
+def _extract_bare_people(text: str) -> list[Person]:
+    return [Person(address=addr) for addr in extract_bare_address_strings(text)]
+
+
 @dp.message(F.text)
 async def on_text(m: Message):
     if not _allowed(m):
@@ -574,13 +580,18 @@ async def on_text(m: Message):
     try:
         people = await extract_people(text)
     except Exception as e:
-        log.exception("LLM call failed")
-        await m.answer(
-            "⏳ LLM сейчас недоступна или перегружена. Попробуй ещё раз через минуту.\n\n"
-            f"<code>{type(e).__name__}: {str(e)[:200]}</code>",
-            reply_markup=main_reply_kb(),
-        )
-        return
+        people = _extract_bare_people(text)
+        if not people:
+            log.exception("LLM call failed")
+            await m.answer(
+                "⏳ LLM сейчас недоступна или перегружена. Попробуй ещё раз через минуту.\n\n"
+                f"<code>{type(e).__name__}: {str(e)[:200]}</code>",
+                reply_markup=main_reply_kb(),
+            )
+            return
+
+    if not people:
+        people = _extract_bare_people(text)
 
     if not people:
         await m.answer(
@@ -629,7 +640,7 @@ async def on_text(m: Message):
             blocks.append(f"⚠️ Ошибка обработки записи: <code>{type(e).__name__}: {str(e)[:200]}</code>")
     out = "\n\n———————————\n\n".join(blocks)
 
-    kb = _clean_kb() if "FIRST NAME:" in out else main_reply_kb()
+    kb = _clean_kb() if ("FIRST NAME:" in out or "ADRESS:" in out) else main_reply_kb()
     for chunk in _chunks(out):
         await m.answer(chunk, reply_markup=kb)
 

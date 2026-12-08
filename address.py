@@ -346,14 +346,36 @@ def _resolve_locality_and_town(
             loc = ""
     elif (
         not lr_matched
-        and loc
         and pc_info
         and post_town
-        and norm_place(loc) == norm_place(pc_info.get("admin_ward") or "")
+        and norm_place(post_town) != "london"
         and _is_unparished(pc_info)
-        and norm_place(pc_info.get("bua") or "") == norm_place(post_town)
     ):
-        loc = ""
+        bua_clean = _clean_locality(pc_info.get("bua") or "")
+        ward_clean = _clean_locality(pc_info.get("admin_ward") or "")
+        if (
+            loc
+            and ward_clean
+            and norm_place(loc) == norm_place(ward_clean)
+            and bua_clean
+            and norm_place(bua_clean) == norm_place(post_town)
+        ):
+            loc = ""
+        elif (
+            bua_clean
+            and norm_place(bua_clean) != norm_place(post_town)
+            and norm_place(bua_clean) != norm_place(pc_info.get("admin_district") or "")
+            and not _is_county_or_country(bua_clean, pc)
+        ):
+            loc_words = set(norm_place(loc).split()) if loc else set()
+            ward_words = set(norm_place(ward_clean).split()) if ward_clean else set()
+            if not loc or (
+                ward_words
+                and loc_words
+                and loc_words.issubset(ward_words)
+                and norm_place(loc) != norm_place(bua_clean)
+            ):
+                loc = bua_clean
     return loc, post_town
 
 
@@ -1254,3 +1276,53 @@ async def verify_address(
         if res is not None:
             return res
         return await _free_lookup(client, pc, info, flat, number, street, town, notes, locality_in=locality)
+
+
+def _clean_bare_line(line: str) -> str:
+    s = (line or "").strip()
+    s = re.sub(r"^\s*(?:\d+[.)]\s*|[-•*]\s+)", "", s)
+    s = re.sub(r"^(?:Address|Adress)\s*:\s*", "", s, flags=re.IGNORECASE)
+    return s.strip().strip(",")
+
+
+def _is_valid_bare_candidate(candidate: str) -> bool:
+    if not candidate or not _POSTCODE_RE.search(candidate):
+        return False
+    rest = _POSTCODE_RE.sub("", candidate)
+    rest = _COUNTRY_TAIL.sub("", rest)
+    rest = re.sub(r"[\s,;:.()\-/]+", " ", rest).strip()
+    return bool(re.search(r"[A-Za-z]{2,}", rest))
+
+
+def extract_bare_address_strings(text: str) -> list[str]:
+    """Извлекает одиночный или списочный UK-адрес без ФИО по наличию UK-посткода."""
+    if not text or not text.strip():
+        return []
+    matches = _POSTCODE_RE.findall(text)
+    if not matches:
+        return []
+
+    non_empty = [ln for ln in (_clean_bare_line(raw) for raw in text.splitlines()) if ln]
+    if not non_empty:
+        return []
+
+    if len(matches) == 1:
+        joined = ", ".join(non_empty)
+        return [joined] if _is_valid_bare_candidate(joined) else []
+
+    out: list[str] = []
+    buf: list[str] = []
+    i = 0
+    while i < len(non_empty):
+        line = non_empty[i]
+        buf.append(line)
+        if _POSTCODE_RE.search(line):
+            if i + 1 < len(non_empty) and _is_uk_country(non_empty[i + 1]):
+                buf.append(non_empty[i + 1])
+                i += 1
+            cand = ", ".join(buf)
+            buf = []
+            if _is_valid_bare_candidate(cand):
+                out.append(cand)
+        i += 1
+    return out

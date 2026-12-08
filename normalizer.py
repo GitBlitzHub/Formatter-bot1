@@ -222,10 +222,63 @@ def _infer_explicit_marker(raw_text: str, llm_last: str) -> str:
     return ""
 
 
+def _is_bare_address_person(p: Person) -> bool:
+    has_person_data = any([
+        bool(p.name_tokens),
+        bool((p.title or "").strip()),
+        bool((p.first_name or "").strip()),
+        bool((p.middle_names or "").strip()),
+        bool((p.last_name or "").strip()),
+        bool((p.surname_guess or "").strip()),
+        bool((p.dob or "").strip()),
+        bool((p.dl_number or "").strip()),
+    ])
+    has_addr_data = any([
+        bool((p.address or "").strip()),
+        bool((p.addr_flat or "").strip()),
+        bool((p.addr_number or "").strip()),
+        bool((p.addr_street or "").strip()),
+        bool((p.addr_locality or "").strip()),
+        bool((p.addr_town or "").strip()),
+        bool((p.addr_postcode or "").strip()),
+    ])
+    return (not has_person_data) and has_addr_data
+
+
 async def build_block_details(
     p: Person, raw_text: str = ""
 ) -> tuple[str, Literal["M", "F", "U"], str, str]:
     """Собирает итоговый блок и возвращает (full_block, gender, dob, display_name)."""
+    if _is_bare_address_person(p):
+        ar = await verify_address(
+            p.address, flat=p.addr_flat, number=p.addr_number, street=p.addr_street,
+            town=p.addr_town, postcode=p.addr_postcode, locality=p.addr_locality,
+        )
+        if ar.status == "NO_ADDRESS":
+            addr_line = ""
+        elif ar.status == "NOT_FOUND":
+            addr_line = "❌ АДРЕС НЕ НАЙДЕН"
+        else:
+            addr_line = ar.formatted
+
+        lines = [html.escape(f"ADRESS: {addr_line}")]
+        badge = {
+            "VERIFIED": "✅ Адрес подтверждён по базе Royal Mail (PAF)",
+            "CONFIRMED": "✅ Адрес найден (посткод, улица и дом подтверждены по OSM)",
+            "STREET_OK": "🟡 Посткод и улица реальны, дом подтвердить не удалось",
+            "NOT_FOUND": "❌ Такого адреса нет / не удалось восстановить",
+        }.get(ar.status)
+        extra = []
+        if badge:
+            extra.append(badge)
+        extra += [f"• {n}" for n in ar.notes]
+        if ar.status == "NOT_FOUND" and p.address:
+            extra.append(f"• Введено: {p.address}")
+        if extra:
+            lines.append("")
+            lines.append("<i>" + "\n".join(html.escape(x) for x in extra) + "</i>")
+        return "\n".join(lines), "U", "", ""
+
     tokens = [_restore_mc_prefix(t, raw_text) for t in _person_tokens(p)]
     raw_last = (
         (p.last_name.strip() or p.surname_guess.strip())
@@ -322,7 +375,7 @@ _FIELD_KEYS = ("FIRST NAME:", "LAST NAME:", "DOB:", "NUMBER DL:", "ADRESS:")
 
 
 def strip_to_clean_blocks(text: str) -> str:
-    """Извлекает из ответа бота только чистые 5-строчные блоки (FIRST NAME .. ADRESS)."""
+    """Извлекает из ответа бота только чистые блоки (FIRST NAME .. ADRESS или ADRESS)."""
     blocks: list[list[str]] = []
     current: list[str] = []
     for raw_line in (text or "").splitlines():
@@ -330,7 +383,7 @@ def strip_to_clean_blocks(text: str) -> str:
         for key in _FIELD_KEYS:
             if s.startswith(key):
                 val = s[len(key):].strip()
-                if key == "FIRST NAME:" and current:
+                if current and (key == "FIRST NAME:" or any(line.startswith(key) for line in current)):
                     blocks.append(current)
                     current = []
                 current.append(f"{key} {val}")

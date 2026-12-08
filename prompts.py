@@ -66,6 +66,16 @@ SYSTEM_PROMPT = """
    (исключение — если название графства совпадает с самим городом, напр. Bristol или Durham).
    Если адреса нет — всё "".
 
+9. «Голые» адреса без ФИО и даты рождения:
+   Если в тексте НЕТ имени человека и НЕТ даты рождения, но есть один или несколько
+   UK-адресов — извлеки каждый адрес отдельным объектом в "people" с пустыми
+   title="", gender="U", name_tokens=[], surname_guess="", surname_marker="",
+   first_name="", middle_names="", last_name="", dob="", dl_number="" и
+   заполненными полями address, addr_flat, addr_number, addr_street, addr_locality,
+   addr_town, addr_postcode.
+   Если же в сообщении нет ни людей, ни адресов (обычный чат, вопрос, случайные цифры) —
+   верни {"people": []}.
+
 ВАЖНО:
 - Ничего не выдумывай. Нет данных -> пустая строка.
 - Каждое поле — плоская строка. Никаких вложенных объектов и списков.
@@ -122,6 +132,26 @@ SYSTEM_PROMPT = """
 "surname_guess":"Smith","surname_marker":"","first_name":"John","middle_names":"",
 "last_name":"Smith","dob":"01.02.1980","dl_number":"","address":"Woodlands vyse road boughton, Northampton, NN2 8SE",
 "addr_flat":"Woodlands","addr_number":"","addr_street":"Vyse Road","addr_locality":"Boughton","addr_town":"Northampton","addr_postcode":"NN2 8SE"}]}
+
+Ввод («голый» адрес без ФИО и DOB):
+"63 Matthysens Way, St. Mellons (Trowbridge), Cardiff, Wales, CF3 0PL"
+Вывод:
+{"people":[{"title":"","gender":"U","name_tokens":[],
+"surname_guess":"","surname_marker":"","first_name":"","middle_names":"",
+"last_name":"","dob":"","dl_number":"","address":"63 Matthysens Way, St. Mellons (Trowbridge), Cardiff, CF3 0PL",
+"addr_flat":"","addr_number":"63","addr_street":"Matthysens Way","addr_locality":"St. Mellons","addr_town":"Cardiff","addr_postcode":"CF3 0PL"}]}
+
+Ввод (список «голых» адресов без ФИО):
+"Flat 13, Centre Court, 3 High Street, Camberley, GU15 3QU\nFLAT 8, ELM HOUSE, ALLERTON PARK, LEEDS, LS7 4ND"
+Вывод:
+{"people":[{"title":"","gender":"U","name_tokens":[],
+"surname_guess":"","surname_marker":"","first_name":"","middle_names":"",
+"last_name":"","dob":"","dl_number":"","address":"Flat 13, Centre Court, 3 High Street, Camberley, GU15 3QU",
+"addr_flat":"Flat 13, Centre Court","addr_number":"3","addr_street":"High Street","addr_locality":"","addr_town":"Camberley","addr_postcode":"GU15 3QU"},
+{"title":"","gender":"U","name_tokens":[],
+"surname_guess":"","surname_marker":"","first_name":"","middle_names":"",
+"last_name":"","dob":"","dl_number":"","address":"FLAT 8, ELM HOUSE, ALLERTON PARK, LEEDS, LS7 4ND",
+"addr_flat":"Flat 8, Elm House","addr_number":"","addr_street":"Allerton Park","addr_locality":"","addr_town":"Leeds","addr_postcode":"LS7 4ND"}]}
 """.strip()
 
 
