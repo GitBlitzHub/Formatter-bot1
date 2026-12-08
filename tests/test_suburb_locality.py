@@ -337,3 +337,217 @@ def test_k4_lr_empty_or_timeout_preserves_suburbs_and_villages(monkeypatch):
     )
     assert res_hullbridge.status == "CONFIRMED"
     assert res_hullbridge.formatted == "15 Ferry Road, Hullbridge, Hockley, SS5 6JU"
+
+
+# ------------------------------------ lr_locality == post_town (К1–К4) ---
+
+
+def test_lr_locality_same_as_post_town_drops_suburb(monkeypatch):
+    monkeypatch.setenv("ADDRESS_TOWN_UPPERCASE", "0")
+    _mock_network(
+        monkeypatch,
+        pc_info_map={"CH4 7PR": CH4_7PR_PC_INFO},
+        lr_rows_map={
+            "CH4 7PR": [
+                {
+                    "paon": "9",
+                    "street": "DENSTONE DRIVE",
+                    "locality": "CHESTER",
+                    "town": "CHESTER",
+                    "pc": "CH4 7PR",
+                }
+            ]
+        },
+    )
+
+    res = asyncio.run(
+        address.verify_address(
+            "9 Denstone Drive, Westminster Park, Chester, CH4 7PR, United Kingdom"
+        )
+    )
+    assert res.status == "CONFIRMED"
+    assert res.formatted == "9 Denstone Drive, Chester, CH4 7PR"
+
+
+def test_resolve_locality_and_town_lr_locality_same_as_post_town():
+    loc, town = address._resolve_locality_and_town(
+        "CH4 7PR",
+        "Chester",
+        "Westminster Park",
+        lr_town="Chester",
+        lr_locality="Chester",
+        pc_info=CH4_7PR_PC_INFO,
+        lr_matched=True,
+    )
+    assert (loc, town) == ("", "Chester")
+
+
+def test_lr_mixed_rows_locality_town_and_none_or_real(monkeypatch):
+    monkeypatch.setenv("ADDRESS_TOWN_UPPERCASE", "0")
+
+    # 1) Смешанные rows: первая строка locality="CHESTER", строка hit с locality=None
+    _mock_network(
+        monkeypatch,
+        pc_info_map={"CH4 7PR": CH4_7PR_PC_INFO},
+        lr_rows_map={
+            "CH4 7PR": [
+                {
+                    "paon": "7",
+                    "street": "DENSTONE DRIVE",
+                    "locality": "CHESTER",
+                    "town": "CHESTER",
+                    "pc": "CH4 7PR",
+                },
+                {
+                    "paon": "9",
+                    "street": "DENSTONE DRIVE",
+                    "locality": None,
+                    "town": "CHESTER",
+                    "pc": "CH4 7PR",
+                },
+            ]
+        },
+    )
+    res_none = asyncio.run(
+        address.verify_address(
+            "9 Denstone Drive, Westminster Park, Chester, CH4 7PR, United Kingdom"
+        )
+    )
+    assert res_none.status == "CONFIRMED"
+    assert res_none.formatted == "9 Denstone Drive, Chester, CH4 7PR"
+
+    # 2) Смешанные rows: первая строка с locality==town, а строка hit — с реальной locality
+    _mock_network(
+        monkeypatch,
+        pc_info_map={
+            "NN2 8SE": {
+                "postcode": "NN2 8SE",
+                "latitude": 52.275,
+                "longitude": -0.901,
+                "admin_district": "West Northamptonshire",
+                "parish": "Boughton",
+                "bua": "Northampton",
+                "admin_ward": "Brixworth",
+            }
+        },
+        lr_rows_map={
+            "NN2 8SE": [
+                {
+                    "paon": "1",
+                    "street": "VYSE ROAD",
+                    "locality": "NORTHAMPTON",
+                    "town": "NORTHAMPTON",
+                    "pc": "NN2 8SE",
+                },
+                {
+                    "paon": "WOODLANDS",
+                    "street": "VYSE ROAD",
+                    "locality": "BOUGHTON",
+                    "town": "NORTHAMPTON",
+                    "pc": "NN2 8SE",
+                },
+            ]
+        },
+    )
+    res_real_hit = asyncio.run(
+        address.verify_address(
+            "Woodlands, Vyse Road, Boughton, Northampton, NN2 8SE",
+            flat="Woodlands",
+            number="",
+            street="Vyse Road",
+            locality="Boughton",
+            town="Northampton",
+            postcode="NN2 8SE",
+        )
+    )
+    assert res_real_hit.status == "CONFIRMED"
+    assert res_real_hit.formatted == "Woodlands, Vyse Road, Boughton, Northampton, NN2 8SE"
+
+    # 3) Смешанные rows: у hit locality="", у другой строки (после строки с locality==town) — реальная locality
+    _mock_network(
+        monkeypatch,
+        pc_info_map={
+            "NN2 8SE": {
+                "postcode": "NN2 8SE",
+                "latitude": 52.275,
+                "longitude": -0.901,
+                "admin_district": "West Northamptonshire",
+                "parish": "West Northamptonshire, unparished area",
+                "bua": "Northampton",
+                "admin_ward": "Brixworth",
+            }
+        },
+        lr_rows_map={
+            "NN2 8SE": [
+                {
+                    "paon": "1",
+                    "street": "VYSE ROAD",
+                    "locality": "NORTHAMPTON",
+                    "town": "NORTHAMPTON",
+                    "pc": "NN2 8SE",
+                },
+                {
+                    "paon": "WOODLANDS",
+                    "street": "VYSE ROAD",
+                    "locality": "",
+                    "town": "NORTHAMPTON",
+                    "pc": "NN2 8SE",
+                },
+                {
+                    "paon": "3",
+                    "street": "VYSE ROAD",
+                    "locality": "BOUGHTON",
+                    "town": "NORTHAMPTON",
+                    "pc": "NN2 8SE",
+                },
+            ]
+        },
+    )
+    res_real_other = asyncio.run(
+        address.verify_address(
+            "Woodlands, Vyse Road, Boughton, Northampton, NN2 8SE",
+            flat="Woodlands",
+            number="",
+            street="Vyse Road",
+            locality="Boughton",
+            town="Northampton",
+            postcode="NN2 8SE",
+        )
+    )
+    assert res_real_other.status == "CONFIRMED"
+    assert res_real_other.formatted == "Woodlands, Vyse Road, Boughton, Northampton, NN2 8SE"
+
+
+def test_real_parish_preserved_when_lr_locality_equals_town(monkeypatch):
+    monkeypatch.setenv("ADDRESS_TOWN_UPPERCASE", "0")
+    _mock_network(
+        monkeypatch,
+        pc_info_map={
+            "SS5 6JU": {
+                "postcode": "SS5 6JU",
+                "latitude": 51.622,
+                "longitude": 0.614,
+                "admin_district": "Rochford",
+                "parish": "Hullbridge",
+                "bua": "Hullbridge",
+                "admin_ward": "Hullbridge",
+            }
+        },
+        lr_rows_map={
+            "SS5 6JU": [
+                {
+                    "paon": "15",
+                    "street": "FERRY ROAD",
+                    "locality": "HOCKLEY",
+                    "town": "HOCKLEY",
+                    "pc": "SS5 6JU",
+                }
+            ]
+        },
+    )
+
+    res = asyncio.run(
+        address.verify_address("15 Ferry Road, Hullbridge, Hockley, SS5 6JU")
+    )
+    assert res.status == "CONFIRMED"
+    assert res.formatted == "15 Ferry Road, Hullbridge, Hockley, SS5 6JU"
